@@ -2,7 +2,7 @@
 
 実運用データ（航空 LiDAR・車載 LiDAR・地上型スキャナ・三角測量スキャナ）を対象に、
 「どこにビットが使われているか」を実測し、そこから設計した可逆の点群符号器（**PCC2** および次世代 **PCC3 v3**）と、
-その成果をまとめた論文 3 本を置いている。
+その成果をまとめた論文 4 本を置いている。
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
 
@@ -10,7 +10,7 @@
 
 ## 次世代符号器 PCC3 v3（最新到達点）
 
-PCC2 v5 の理論的ボトルネック（`zigzag` 結合・単一文脈・総当たり候補選択・KD 木依存）を刷新し、**純整数固定小数点ロジスティック文脈混合＋光線結合条件付き座標復号（RCCD-MoE）＋物理因果 DAG コンテナ＋決定性マルチコア並列** を実装した完全可逆・決定論的符号器。詳細と全実験記録は [docs/pcc3_theory_and_results.md](docs/pcc3_theory_and_results.md) を参照。
+PCC2 v5 の理論的ボトルネック（`zigzag` 結合・単一文脈・総当たり候補選択・KD 木依存）を刷新し、**純整数固定小数点ロジスティック文脈混合＋光線結合条件付き座標復号（RCCD-MoE）＋物理因果 DAG コンテナ＋決定性マルチコア並列** を実装した完全可逆・決定論的符号器。論文は [paper/pcc3.pdf](paper/pcc3.pdf)、実験ログ・仕様詳細は [docs/pcc3_theory_and_results.md](docs/pcc3_theory_and_results.md) を参照。
 
 - **4,929 万点フル `AHN4` タイル（439.7 MB LAZ）**:
   - `PCC3 v3 max-8t`（完全可逆）: **`286.7 MB` (`46.54 bpp`, LAZ 比 −34.80% / −153.0 MB 削減)**、enc 77.3s / dec 62.6s
@@ -36,16 +36,17 @@ python3 python/verify_pcc3_suite.py
 
 ## 論文
 
-姉妹論文で、依存は下から上への一方向。符号化論文は単独で読める。
+姉妹論文 4 本で、依存は下から上への一方向。`coding.pdf`・`order.pdf` は単独で読め、`pcc3.pdf` が最新の到達点（PCC3 v3）をまとめている。
 
 | | 内容 |
 |---|---|
+| [Ray-Coupled Context Mixing and Physical-DAG Streaming for Bit-Exact Point Cloud Compression](paper/pcc3.pdf) | **PCC3 v3**: 純整数固定小数点ロジスティック文脈混合＋光線結合条件付き座標復号（RCCD-MoE）＋KD 木不要の物理因果 DAG コンテナ＋決定性マルチコア並列・高速プロファイル・誤差上限保証 (`--eps`) の理論と全実測（4,929 万点 AHN4・KITTI 108 frame・TLS ほか） |
 | [Lossless Coding of Airborne LiDAR Attributes in a Geometry-Derived Order](paper/coding.pdf) | 容器が幾何を先に復号する性質を使い、座標だけで決まる順序と予測子を副情報なしで使う |
-| [A Representation Normalization Layer for Point Cloud Compression](paper/pcc.pdf) | 符号化の前段に置く可逆写像の族。恒等写像を含めて実測で選ぶことで「元より悪化しない」を構成的に保証する。自前の器を単独で使った結果も載せる |
+| [A Representation Normalization Layer for Point Cloud Compression](paper/pcc.pdf) | 符号化の前段に置く可逆写像の族。恒等写像を含めて実測で選ぶことで「元より悪化しない」を構成的に保証する。自前の器（PCC2）を単独で使った結果も載せる |
 | [Input Order Is an Uncontrolled Variable in Lossless Point Cloud Compression Benchmarks](paper/order.pdf) | 点の並びが可逆符号器の比較を左右することを、8 通りの順序・4 符号器・17 ファイルの 41 ブロック、計 324 行で示す |
 
-最初の 2 本の主な構成は LASzip を内側のコーデックとして用いる。自前の器（PCC2）を単独で使った結果は
-`pcc.pdf` の「The container standing alone」にある。
+`coding.pdf`・`pcc.pdf` の主な構成は LASzip を内側のコーデックとして用いる。自前の器（PCC2）を単独で使った結果は
+`pcc.pdf` の「The container standing alone」にあり、そのボトルネックを刷新した次世代器（PCC3 v3）の全体像は `pcc3.pdf` にある。
 
 ---
 
@@ -185,7 +186,7 @@ cpp/        C++ 実装（本体）
   tests/fixtures/  回帰試験用の作り物のデータ
 docs/       PCC3 理論・検証記録 (`pcc3_theory_and_results.md`)
 python/     Python の対照実装・検証・ベンチ
-paper/      論文（PDF）
+paper/      論文 4 本（pcc3.pdf・coding.pdf・pcc.pdf・order.pdf）
 scripts/    環境の用意（setup.sh）
 data/       サンプルデータ（git 管理外。setup.sh が取得する）
 ```
