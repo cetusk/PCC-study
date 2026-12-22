@@ -309,7 +309,7 @@ public:
     }
 
 private:
-    int n_ctx_;
+    [[maybe_unused]] int n_ctx_;
     std::vector<uint16_t> tab_;
 };
 

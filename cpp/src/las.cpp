@@ -7,6 +7,9 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <algorithm>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#endif
 
 namespace pcc {
 
@@ -926,6 +929,647 @@ bool write_las(const std::string& path, const PointCloud& pc,
         }
     }
     return true;
+}
+
+
+// =========================================================================
+// Out-of-core streaming LAS/LAZ chunk reader & writer (PCC3 v4)
+// =========================================================================
+struct LasChunkReader::Impl {
+    LzHandle lzh;
+    laszip_POINTER lz = nullptr;
+    laszip_point* pt = nullptr;
+    PointCloud meta;
+    size_t total_n = 0;
+    size_t read_n = 0;
+    bool has_gps = false, has_rgb = false, has_nir = false, has_wave = false;
+    bool has_minmax = false;
+    int32_t lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+    uint32_t by_ret[5] = {0, 0, 0, 0, 0};
+    uint64_t ext_by_ret[15] = {0};
+};
+
+LasChunkReader::~LasChunkReader() { close(); }
+
+void LasChunkReader::close() {
+    if (!impl_) return;
+    if (impl_->lz) {
+        laszip_close_reader(impl_->lz);
+        impl_->lz = nullptr;
+    }
+    delete impl_;
+    impl_ = nullptr;
+}
+
+bool LasChunkReader::open(const std::string& path, PointCloud& meta, uint64_t& total_points,
+                          std::string& err, size_t max_points) {
+    close();
+    impl_ = new Impl();
+    if (laszip_create(&impl_->lzh.p) != 0) { err = "LASzip: create"; close(); return false; }
+    laszip_POINTER lz = impl_->lzh.p;
+    laszip_BOOL compressed = 0;
+    if (laszip_open_reader(lz, path.c_str(), &compressed) != 0) {
+        laszip_CHAR* m = nullptr; laszip_get_error(lz, &m);
+        err = std::string("LASzip: open_reader: ") + (m ? m : "");
+        close(); return false;
+    }
+    impl_->lz = lz;
+    laszip_header* h = nullptr;
+    if (laszip_get_header_pointer(lz, &h) != 0) { err = "LASzip: get_header"; close(); return false; }
+    if (h->version_major != 1 || h->version_minor > 4) {
+        err = "Unsupported LAS version"; close(); return false;
+    }
+
+    PointCloud& pc = impl_->meta;
+    pc = PointCloud{};
+    struct stat st{};
+    pc.src_bytes = (stat(path.c_str(), &st) == 0) ? (uint64_t)st.st_size : 0;
+    pc.src_path = path;
+    pc.point_format = h->point_data_format;
+    pc.point_record_len = h->point_data_record_length;
+    pc.version_minor = h->version_minor;
+    for (int i = 0; i < 3; ++i) {
+        pc.scale[i]  = (&h->x_scale_factor)[i];
+        pc.offset[i] = (&h->x_offset)[i];
+    }
+    uint64_t total = h->extended_number_of_point_records ?
+                     h->extended_number_of_point_records : h->number_of_point_records;
+    size_t n = (max_points && max_points < total) ? max_points : (size_t)total;
+    pc.n = n;
+    impl_->total_n = n;
+    total_points = n;
+
+    read_evlrs(path, pc.evlrs);
+    pc.hdr_known = true;
+    pc.hdr_n = total;
+    {
+        const double mm[6] = {h->max_x, h->min_x, h->max_y, h->min_y, h->max_z, h->min_z};
+        for (int k = 0; k < 6; ++k) pc.hdr_minmax[k] = mm[k];
+    }
+    pc.hdr_legacy_n = h->number_of_point_records;
+    pc.hdr_ext_n = h->extended_number_of_point_records;
+    for (int k = 0; k < 5; ++k) pc.hdr_by_ret[k] = h->number_of_points_by_return[k];
+    for (int k = 0; k < 15; ++k) pc.hdr_ext_by_ret[k] = h->extended_number_of_points_by_return[k];
+    memcpy(pc.hdr_guid + 0, &h->project_ID_GUID_data_1, 4);
+    memcpy(pc.hdr_guid + 4, &h->project_ID_GUID_data_2, 2);
+    memcpy(pc.hdr_guid + 6, &h->project_ID_GUID_data_3, 2);
+    memcpy(pc.hdr_guid + 8, &h->project_ID_GUID_data_4, 8);
+    pc.hdr_waveform_start = h->start_of_waveform_data_packet_record;
+    if (h->user_data_in_header_size && h->user_data_in_header)
+        pc.user_in_header.assign(h->user_data_in_header, h->user_data_in_header + h->user_data_in_header_size);
+    if (h->user_data_after_header_size && h->user_data_after_header)
+        pc.user_after_header.assign(h->user_data_after_header, h->user_data_after_header + h->user_data_after_header_size);
+    pc.file_source_id = h->file_source_ID;
+    pc.global_encoding = h->global_encoding;
+    pc.creation_day = h->file_creation_day;
+    pc.creation_year = h->file_creation_year;
+    pc.system_identifier.assign(h->system_identifier, strnlen(h->system_identifier, 32));
+    pc.generating_software.assign(h->generating_software, strnlen(h->generating_software, 32));
+
+    for (uint32_t i = 0; i < h->number_of_variable_length_records; ++i) {
+        const laszip_vlr_struct& v = h->vlrs[i];
+        const std::string uid = v.user_id;
+        const bool eb_vlr = uid == "LASF_Spec" && v.record_id == 4 &&
+                            v.record_length_after_header > 0 &&
+                            v.record_length_after_header % 192 == 0 && pc.extra_vlr.empty();
+        if (eb_vlr) {
+            parse_extra_vlr(v.data, v.record_length_after_header, pc.extra);
+            pc.extra_vlr.assign(v.data, v.data + v.record_length_after_header);
+            pc.extra_vlr_desc = v.description;
+            pc.extra_vlr_pos = (uint32_t)pc.vlrs.size();
+        }
+        if (uid == "laszip encoded" || eb_vlr) continue;
+        PointCloud::RawVlr rv;
+        rv.user_id = uid; rv.record_id = v.record_id; rv.description = v.description;
+        rv.data.assign(v.data, v.data + v.record_length_after_header);
+        pc.vlrs.push_back(std::move(rv));
+    }
+
+    auto add_meta_col = [&](const std::string& nm, FType t, bool ex) {
+        pc.order.push_back(nm);
+        Field f; f.ftype = t; f.is_extra = ex;
+        pc.fields[nm] = std::move(f);
+    };
+    impl_->has_gps = (pc.point_format == 1 || pc.point_format >= 3);
+    impl_->has_rgb = (pc.point_format == 2 || pc.point_format == 3 ||
+                      pc.point_format == 5 || pc.point_format == 7 ||
+                      pc.point_format == 8 || pc.point_format == 10);
+    impl_->has_nir = (pc.point_format == 8 || pc.point_format == 10);
+    impl_->has_wave = (pc.point_format == 4 || pc.point_format == 5 ||
+                       pc.point_format == 9 || pc.point_format == 10);
+
+    add_meta_col("intensity", FType::U16, false);
+    add_meta_col("bit_fields", FType::U16, false);
+    add_meta_col("classification", FType::U8, false);
+    add_meta_col("user_data", FType::U8, false);
+    add_meta_col("scan_angle", FType::I16, false);
+    add_meta_col("point_source_id", FType::U16, false);
+    if (impl_->has_gps) add_meta_col("gps_time", FType::F64, false);
+    if (impl_->has_rgb) {
+        add_meta_col("red", FType::U16, false);
+        add_meta_col("green", FType::U16, false);
+        add_meta_col("blue", FType::U16, false);
+    }
+    if (impl_->has_nir) add_meta_col("nir", FType::U16, false);
+    if (impl_->has_wave)
+        for (int k = 0; k < 29; ++k) add_meta_col("wave_packet#" + std::to_string(k), FType::U8, false);
+
+    {
+        static const int BASE[11] = {20, 28, 26, 34, 57, 63, 30, 36, 38, 59, 67};
+        const int pf = pc.point_format & 0x3F;
+        if (pf <= 10) {
+            int described = 0;
+            for (const auto& e : pc.extra)
+                described = std::max(described, e.byte_offset + (e.nbytes > 0 ? e.nbytes : ftype_size(e.type)));
+            const int total_ex = (int)pc.point_record_len - BASE[pf];
+            if (total_ex > described) {
+                ExtraDim u; u.undocumented = true; u.nbytes = total_ex - described;
+                u.byte_offset = described; u.raw_dt = 0;
+                pc.extra.push_back(u);
+            }
+        }
+    }
+    assign_extra_cols(pc);
+    for (const auto& e : pc.extra) {
+        if (e.nbytes > 0)
+            for (int k = 0; k < e.nbytes; ++k) add_meta_col(e.col + "#" + std::to_string(k), FType::U8, true);
+        else
+            add_meta_col(e.col, e.type, true);
+    }
+
+    if (laszip_get_point_pointer(lz, &impl_->pt) != 0) { err = "LASzip: get_point"; close(); return false; }
+    meta = pc;
+    return true;
+}
+
+bool LasChunkReader::read_chunk(size_t max_n, PointCloud& pc, std::string& err) {
+    if (!impl_ || !impl_->lz) { err = "LasChunkReader: not open"; return false; }
+    size_t rem = impl_->total_n - impl_->read_n;
+    size_t n = std::min(max_n, rem);
+    pc = PointCloud{};
+    pc.n = n;
+    pc.point_format = impl_->meta.point_format;
+    pc.point_record_len = impl_->meta.point_record_len;
+    pc.version_minor = impl_->meta.version_minor;
+    for (int i = 0; i < 3; ++i) { pc.scale[i] = impl_->meta.scale[i]; pc.offset[i] = impl_->meta.offset[i]; }
+    pc.order = impl_->meta.order;
+    pc.extra = impl_->meta.extra;
+    if (n == 0) return true;
+
+    struct Lazy {
+        std::vector<int64_t>* v = nullptr;
+        int64_t first = 0;
+        bool started = false, varied = false;
+        size_t n = 0;
+        inline void put(size_t i, int64_t val) {
+            if (!started) { first = val; started = true; return; }
+            if (!varied) {
+                if (val == first) return;
+                varied = true;
+                v->assign(n, first);
+            }
+            (*v)[i] = val;
+        }
+    };
+    std::vector<Lazy> lz_f;
+    lz_f.reserve(pc.order.size());
+    for (const auto& nm : pc.order) {
+        Field f;
+        const Field& mf = impl_->meta.fields.at(nm);
+        f.ftype = mf.ftype; f.is_extra = mf.is_extra;
+        pc.fields[nm] = std::move(f);
+        Lazy L; L.v = &pc.fields[nm].v; L.n = n;
+        lz_f.push_back(L);
+    }
+    size_t idx = 0;
+    const size_t I_INT = idx++, I_BF = idx++, I_CLS = idx++, I_UD = idx++, I_SA = idx++, I_PSI = idx++;
+    size_t I_GPS = 0, I_R = 0, I_G = 0, I_B = 0, I_NIR = 0;
+    if (impl_->has_gps) I_GPS = idx++;
+    if (impl_->has_rgb) { I_R = idx++; I_G = idx++; I_B = idx++; }
+    if (impl_->has_nir) I_NIR = idx++;
+    std::vector<size_t> I_WV;
+    if (impl_->has_wave) for (int k = 0; k < 29; ++k) I_WV.push_back(idx++);
+    std::vector<std::vector<size_t>> I_EX;
+    for (const auto& e : pc.extra) {
+        std::vector<size_t> ids;
+        if (e.nbytes > 0) for (int k = 0; k < e.nbytes; ++k) ids.push_back(idx++);
+        else ids.push_back(idx++);
+        I_EX.push_back(std::move(ids));
+    }
+
+    pc.X.resize(n); pc.Y.resize(n); pc.Z.resize(n);
+    laszip_POINTER lz = impl_->lz;
+    laszip_point* p = impl_->pt;
+    const bool ext_pf = (pc.point_format & 0x3F) >= 6;
+    for (size_t i = 0; i < n; ++i) {
+        LZ_CHECK(laszip_read_point(lz), "read_point");
+        pc.X[i] = p->X; pc.Y[i] = p->Y; pc.Z[i] = p->Z;
+        if (!impl_->has_minmax) {
+            impl_->lo[0] = impl_->hi[0] = p->X;
+            impl_->lo[1] = impl_->hi[1] = p->Y;
+            impl_->lo[2] = impl_->hi[2] = p->Z;
+            impl_->has_minmax = true;
+        } else {
+            if (p->X < impl_->lo[0]) impl_->lo[0] = p->X;
+            if (p->X > impl_->hi[0]) impl_->hi[0] = p->X;
+            if (p->Y < impl_->lo[1]) impl_->lo[1] = p->Y;
+            if (p->Y > impl_->hi[1]) impl_->hi[1] = p->Y;
+            if (p->Z < impl_->lo[2]) impl_->lo[2] = p->Z;
+            if (p->Z > impl_->hi[2]) impl_->hi[2] = p->Z;
+        }
+        lz_f[I_INT].put(i, p->intensity);
+        uint16_t bf;
+        if (pc.point_format >= 6) {
+            bf = (uint16_t)(p->extended_return_number
+                            | (p->extended_number_of_returns << 4)
+                            | (p->scan_direction_flag << 8)
+                            | (p->edge_of_flight_line << 9)
+                            | (p->extended_classification_flags << 10)
+                            | (p->extended_scanner_channel << 14));
+        } else {
+            bf = (uint16_t)(p->return_number
+                            | (p->number_of_returns << 4)
+                            | (p->scan_direction_flag << 8)
+                            | (p->edge_of_flight_line << 9)
+                            | (p->synthetic_flag << 10)
+                            | (p->keypoint_flag << 11)
+                            | (p->withheld_flag << 12));
+        }
+        lz_f[I_BF].put(i, bf);
+        const int rn = ext_pf ? (int)(bf & 15) : (int)(bf & 7);
+        if (!ext_pf && rn >= 1 && rn <= 5) ++impl_->by_ret[rn - 1];
+        if (rn >= 1 && rn <= 15) ++impl_->ext_by_ret[rn - 1];
+
+        lz_f[I_CLS].put(i, p->extended_classification ? p->extended_classification : p->classification);
+        lz_f[I_UD].put(i, p->user_data);
+        lz_f[I_SA].put(i, pc.point_format >= 6 ? (int64_t)p->extended_scan_angle : (int64_t)p->scan_angle_rank);
+        lz_f[I_PSI].put(i, p->point_source_ID);
+        if (impl_->has_gps) { uint64_t b; memcpy(&b, &p->gps_time, 8); lz_f[I_GPS].put(i, (int64_t)b); }
+        if (impl_->has_rgb) { lz_f[I_R].put(i, p->rgb[0]); lz_f[I_G].put(i, p->rgb[1]); lz_f[I_B].put(i, p->rgb[2]); }
+        if (impl_->has_wave) for (int k = 0; k < 29; ++k) lz_f[I_WV[k]].put(i, (int64_t)p->wave_packet[k]);
+        if (impl_->has_nir) lz_f[I_NIR].put(i, p->rgb[3]);
+        for (size_t k = 0; k < pc.extra.size(); ++k) {
+            const auto& e = pc.extra[k];
+            const int need = e.nbytes > 0 ? e.nbytes : ftype_size(e.type);
+            if (p->num_extra_bytes >= e.byte_offset + need) {
+                if (e.nbytes > 0)
+                    for (int q = 0; q < e.nbytes; ++q)
+                        lz_f[I_EX[k][q]].put(i, (int64_t)p->extra_bytes[e.byte_offset + q]);
+                else
+                    lz_f[I_EX[k][0]].put(i, read_raw(p->extra_bytes + e.byte_offset, e.type));
+            }
+        }
+    }
+    for (size_t k = 0; k < pc.order.size(); ++k) {
+        Field& fl = pc.fields[pc.order[k]];
+        if (!lz_f[k].varied) {
+            fl.is_const = true; fl.cval = lz_f[k].first;
+            fl.v.clear(); fl.v.shrink_to_fit();
+        }
+    }
+    impl_->read_n += n;
+    return true;
+}
+
+void LasChunkReader::finish_meta(PointCloud& meta) {
+    if (!impl_) return;
+    meta = impl_->meta;
+    meta.n = impl_->read_n;
+    meta.hdr_mask = 0;
+    if (!meta.hdr_known) return;
+    const bool full = (meta.hdr_n == (uint64_t)impl_->read_n);
+    if (full) {
+        double mm[6] = {0, 0, 0, 0, 0, 0};
+        if (impl_->has_minmax) {
+            for (int c = 0; c < 3; ++c) {
+                mm[c * 2 + 0] = (double)impl_->hi[c] * meta.scale[c] + meta.offset[c];
+                mm[c * 2 + 1] = (double)impl_->lo[c] * meta.scale[c] + meta.offset[c];
+            }
+        }
+        const bool ext = (meta.point_format & 0x3F) >= 6;
+        uint32_t ln = (ext || impl_->read_n >= (1ull << 32)) ? 0 : (uint32_t)impl_->read_n;
+        uint64_t en = meta.version_minor >= 4 ? (uint64_t)impl_->read_n : 0;
+        for (int k = 0; k < 6; ++k)
+            if (memcmp(&mm[k], &meta.hdr_minmax[k], sizeof(double)) != 0) meta.hdr_mask |= (uint16_t)(1u << k);
+        if (ln != meta.hdr_legacy_n) meta.hdr_mask |= 1u << 6;
+        if (memcmp(impl_->by_ret, meta.hdr_by_ret, sizeof(impl_->by_ret)) != 0) meta.hdr_mask |= 1u << 7;
+        if (meta.version_minor >= 4 && memcmp(impl_->ext_by_ret, meta.hdr_ext_by_ret, sizeof(impl_->ext_by_ret)) != 0)
+            meta.hdr_mask |= 1u << 8;
+        if (meta.version_minor >= 4 && en != meta.hdr_ext_n) meta.hdr_mask |= 1u << 11;
+    }
+    static const uint8_t zero16[16] = {0};
+    if (memcmp(meta.hdr_guid, zero16, 16) != 0) meta.hdr_mask |= 1u << 9;
+    if (meta.version_minor >= 3 && meta.hdr_waveform_start != 0) meta.hdr_mask |= 1u << 10;
+}
+
+struct LasChunkWriter::Impl {
+    LzHandle lzh;
+    laszip_POINTER lz = nullptr;
+    laszip_point* pt = nullptr;
+    PointCloud meta;
+    std::string path;
+    std::vector<ExtraDim> ex;
+    int extra_off = 0;
+    bool preserve_hdr = true;
+    uint64_t written_n = 0;
+    bool has_minmax = false;
+    int32_t lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+    uint32_t by_ret[5] = {0, 0, 0, 0, 0};
+    uint64_t ext_by_ret[15] = {0};
+};
+
+LasChunkWriter::~LasChunkWriter() {
+    if (impl_) {
+        std::string dummy;
+        close(dummy);
+    }
+}
+
+bool LasChunkWriter::open(const std::string& path, const PointCloud& meta, uint64_t expected_n,
+                          bool preserve_hdr, std::string& err) {
+    if (impl_) { std::string d; close(d); }
+    impl_ = new Impl();
+    impl_->path = path;
+    impl_->meta = meta;
+    impl_->preserve_hdr = preserve_hdr;
+
+    int off = 0;
+    for (auto e : meta.extra) {
+        if (e.col.empty()) e.col = e.name;
+        e.byte_offset = off;
+        off += e.nbytes > 0 ? e.nbytes : ftype_size(e.type);
+        impl_->ex.push_back(e);
+    }
+    impl_->extra_off = off;
+
+    if (laszip_create(&impl_->lzh.p) != 0) { err = "LASzip: create"; delete impl_; impl_ = nullptr; return false; }
+    laszip_POINTER lz = impl_->lzh.p;
+    LZ_CHECK(laszip_preserve_generating_software(lz, 1), "preserve_gen");
+
+    laszip_header h{};
+    h.version_major = 1; h.version_minor = meta.version_minor;
+    h.file_source_ID = meta.file_source_id;
+    h.global_encoding = meta.global_encoding;
+    h.file_creation_day = meta.creation_day;
+    h.file_creation_year = meta.creation_year;
+    memset(h.system_identifier, 0, 32);
+    memcpy(h.system_identifier, meta.system_identifier.c_str(), std::min<size_t>(32, meta.system_identifier.size()));
+    memset(h.generating_software, 0, 32);
+    memcpy(h.generating_software, meta.generating_software.c_str(), std::min<size_t>(32, meta.generating_software.size()));
+    h.header_size = (meta.version_minor >= 4) ? 375 : (meta.version_minor == 3 ? 235 : 227);
+    if (!meta.user_in_header.empty()) {
+        h.header_size = (laszip_U16)(h.header_size + meta.user_in_header.size());
+        h.user_data_in_header_size = (laszip_U32)meta.user_in_header.size();
+        h.user_data_in_header = const_cast<laszip_U8*>(impl_->meta.user_in_header.data());
+    }
+    h.offset_to_point_data = h.header_size;
+    if (!meta.user_after_header.empty()) {
+        h.user_data_after_header_size = (laszip_U32)meta.user_after_header.size();
+        h.user_data_after_header = const_cast<laszip_U8*>(impl_->meta.user_after_header.data());
+        h.offset_to_point_data += h.user_data_after_header_size;
+    }
+    memcpy(&h.project_ID_GUID_data_1, meta.hdr_guid + 0, 4);
+    memcpy(&h.project_ID_GUID_data_2, meta.hdr_guid + 4, 2);
+    memcpy(&h.project_ID_GUID_data_3, meta.hdr_guid + 6, 2);
+    memcpy(h.project_ID_GUID_data_4, meta.hdr_guid + 8, 8);
+    h.point_data_format = meta.point_format;
+    int base = meta.point_record_len;
+    for (const auto& e : meta.extra) base -= (e.nbytes > 0 ? e.nbytes : ftype_size(e.type));
+    h.point_data_record_length = (laszip_U16)(base + off);
+    const bool ext = (meta.point_format & 0x3F) >= 6;
+    if (meta.version_minor >= 4) h.extended_number_of_point_records = expected_n;
+    h.number_of_point_records = (ext || expected_n >= (1ull << 32)) ? 0 : (laszip_U32)expected_n;
+    for (int i = 0; i < 3; ++i) {
+        (&h.x_scale_factor)[i] = meta.scale[i];
+        (&h.x_offset)[i] = meta.offset[i];
+    }
+    if (meta.generating_software.empty()) strncpy(h.generating_software, "pcc3", 31);
+    LZ_CHECK(laszip_set_header(lz, &h), "set_header");
+
+    std::vector<uint8_t> xvlr;
+    std::string xdesc = "extra bytes";
+    std::vector<ExtraDim> exd;
+    for (const auto& e : impl_->ex) if (!e.undocumented) exd.push_back(e);
+    if (!exd.empty()) {
+        if (!meta.extra_vlr.empty() && meta.extra_vlr.size() == exd.size() * 192) {
+            xvlr = meta.extra_vlr; xdesc = meta.extra_vlr_desc;
+        } else {
+            build_extra_vlr(exd, xvlr);
+        }
+    }
+    auto add_extra = [&]() {
+        LZ_CHECK(laszip_add_vlr(lz, "LASF_Spec", 4, (laszip_U16)xvlr.size(),
+                                xdesc.c_str(), xvlr.data()), "add_vlr");
+        return true;
+    };
+    for (size_t k = 0; k < meta.vlrs.size(); ++k) {
+        if (!exd.empty() && k == meta.extra_vlr_pos && !add_extra()) return false;
+        const auto& rv = meta.vlrs[k];
+        LZ_CHECK(laszip_add_vlr(lz, rv.user_id.c_str(), rv.record_id,
+                                (laszip_U16)rv.data.size(), rv.description.c_str(),
+                                rv.data.empty() ? nullptr : const_cast<laszip_U8*>(rv.data.data())), "add_vlr");
+    }
+    if (!exd.empty() && meta.extra_vlr_pos >= meta.vlrs.size() && !add_extra()) return false;
+
+    auto ends_ci = [&](const char* suf) {
+        const size_t m = strlen(suf);
+        if (path.size() < m) return false;
+        for (size_t k = 0; k < m; ++k)
+            if (tolower((unsigned char)path[path.size() - m + k]) != suf[k]) return false;
+        return true;
+    };
+    const laszip_BOOL compress = ends_ci(".laz") ? 1 : 0;
+    LZ_CHECK(laszip_open_writer(lz, path.c_str(), compress), "open_writer");
+    LZ_CHECK(laszip_get_point_pointer(lz, &impl_->pt), "get_point");
+    impl_->lz = lz;
+    return true;
+}
+
+bool LasChunkWriter::write_chunk(const PointCloud& pc, std::string& err) {
+    if (!impl_ || !impl_->lz) { err = "LasChunkWriter: not open"; return false; }
+    if (pc.n == 0) return true;
+    laszip_POINTER lz = impl_->lz;
+    laszip_point* p = impl_->pt;
+    const uint8_t pf = impl_->meta.point_format;
+    const bool ext_pf = (pf & 0x3F) >= 6;
+
+    auto find_f = [&](const char* nm) -> const Field* {
+        auto it = pc.fields.find(nm);
+        return it == pc.fields.end() ? nullptr : &it->second;
+    };
+    const Field* f_int = find_f("intensity");
+    const Field* f_bf  = find_f("bit_fields");
+    const Field* f_cls = find_f("classification");
+    const Field* f_ud  = find_f("user_data");
+    const Field* f_sa  = find_f("scan_angle");
+    const Field* f_psi = find_f("point_source_id");
+    const Field* f_gps = find_f("gps_time");
+    const Field* f_r   = find_f("red");
+    const Field* f_g   = find_f("green");
+    const Field* f_b   = find_f("blue");
+    const Field* f_nir = find_f("nir");
+    const Field* f_wv[29] = {};
+    bool has_wv = (find_f("wave_packet#0") != nullptr);
+    if (has_wv) for (int k = 0; k < 29; ++k) f_wv[k] = find_f(("wave_packet#" + std::to_string(k)).c_str());
+
+    std::vector<std::vector<const Field*>> f_ex(impl_->ex.size());
+    for (size_t k = 0; k < impl_->ex.size(); ++k) {
+        const auto& e = impl_->ex[k];
+        if (e.nbytes > 0) {
+            f_ex[k].resize((size_t)e.nbytes, nullptr);
+            for (int q = 0; q < e.nbytes; ++q)
+                f_ex[k][(size_t)q] = find_f((e.col + "#" + std::to_string(q)).c_str());
+        } else {
+            f_ex[k].push_back(find_f(e.col.c_str()));
+        }
+    }
+
+    for (size_t i = 0; i < pc.n; ++i) {
+        p->X = pc.X[i]; p->Y = pc.Y[i]; p->Z = pc.Z[i];
+        if (!impl_->has_minmax) {
+            impl_->lo[0] = impl_->hi[0] = p->X;
+            impl_->lo[1] = impl_->hi[1] = p->Y;
+            impl_->lo[2] = impl_->hi[2] = p->Z;
+            impl_->has_minmax = true;
+        } else {
+            if (p->X < impl_->lo[0]) impl_->lo[0] = p->X;
+            if (p->X > impl_->hi[0]) impl_->hi[0] = p->X;
+            if (p->Y < impl_->lo[1]) impl_->lo[1] = p->Y;
+            if (p->Y > impl_->hi[1]) impl_->hi[1] = p->Y;
+            if (p->Z < impl_->lo[2]) impl_->lo[2] = p->Z;
+            if (p->Z > impl_->hi[2]) impl_->hi[2] = p->Z;
+        }
+        p->intensity = f_int ? (laszip_U16)f_int->at(i) : 0;
+        const uint16_t bf = f_bf ? (uint16_t)f_bf->at(i) : 0;
+        if (pf >= 6) {
+            p->extended_return_number = bf & 0xFu;
+            p->extended_number_of_returns = (bf >> 4) & 0xFu;
+            p->scan_direction_flag = (bf >> 8) & 1u;
+            p->edge_of_flight_line = (bf >> 9) & 1u;
+            p->extended_classification_flags = (bf >> 10) & 0xFu;
+            p->extended_scanner_channel = (bf >> 14) & 3u;
+            p->return_number = (bf & 7u);
+            p->number_of_returns = ((bf >> 4) & 7u);
+        } else {
+            p->return_number = bf & 7u;
+            p->number_of_returns = (bf >> 4) & 7u;
+            p->scan_direction_flag = (bf >> 8) & 1u;
+            p->edge_of_flight_line = (bf >> 9) & 1u;
+            p->synthetic_flag = (bf >> 10) & 1u;
+            p->keypoint_flag = (bf >> 11) & 1u;
+            p->withheld_flag = (bf >> 12) & 1u;
+            p->extended_return_number = p->return_number;
+            p->extended_number_of_returns = p->number_of_returns;
+            p->extended_classification_flags = (bf >> 10) & 7u;
+            p->extended_scanner_channel = 0;
+        }
+        const int rn = ext_pf ? (int)(bf & 15) : (int)(bf & 7);
+        if (!ext_pf && rn >= 1 && rn <= 5) ++impl_->by_ret[rn - 1];
+        if (rn >= 1 && rn <= 15) ++impl_->ext_by_ret[rn - 1];
+
+        const uint8_t cl = f_cls ? (uint8_t)f_cls->at(i) : 0;
+        p->extended_classification = cl;
+        p->classification = (cl < 32) ? cl : 0;
+        p->user_data = f_ud ? (laszip_U8)f_ud->at(i) : 0;
+        const int64_t sa = f_sa ? f_sa->at(i) : 0;
+        if (pf >= 6) {
+            p->extended_scan_angle = (laszip_I16)sa;
+            p->scan_angle_rank = (laszip_I8)(sa * 0.006);
+        } else {
+            p->scan_angle_rank = (laszip_I8)sa;
+            p->extended_scan_angle = (laszip_I16)(p->scan_angle_rank / 0.006);
+        }
+        p->point_source_ID = f_psi ? (laszip_U16)f_psi->at(i) : 0;
+        if (f_gps) { uint64_t b = (uint64_t)f_gps->at(i); memcpy(&p->gps_time, &b, 8); }
+        if (f_r && f_g && f_b) {
+            p->rgb[0] = (laszip_U16)f_r->at(i);
+            p->rgb[1] = (laszip_U16)f_g->at(i);
+            p->rgb[2] = (laszip_U16)f_b->at(i);
+        }
+        if (f_nir) p->rgb[3] = (laszip_U16)f_nir->at(i);
+        if (has_wv) {
+            for (int k = 0; k < 29; ++k) p->wave_packet[k] = f_wv[k] ? (uint8_t)f_wv[k]->at(i) : 0;
+        }
+        if (impl_->extra_off && p->extra_bytes && p->num_extra_bytes >= impl_->extra_off) {
+            memset(p->extra_bytes, 0, (size_t)p->num_extra_bytes);
+            for (size_t k = 0; k < impl_->ex.size(); ++k) {
+                const auto& e = impl_->ex[k];
+                if (e.nbytes > 0) {
+                    for (int q = 0; q < e.nbytes; ++q)
+                        if (f_ex[k][(size_t)q]) p->extra_bytes[e.byte_offset + q] = (uint8_t)f_ex[k][(size_t)q]->at(i);
+                } else if (f_ex[k][0]) {
+                    write_raw(p->extra_bytes + e.byte_offset, e.type, f_ex[k][0]->at(i));
+                }
+            }
+        }
+        LZ_CHECK(laszip_write_point(lz), "write_point");
+    }
+    impl_->written_n += pc.n;
+    return true;
+}
+
+bool LasChunkWriter::close(std::string& err) {
+    if (!impl_) return true;
+    laszip_POINTER lz = impl_->lz;
+    bool ok = true;
+    if (lz) {
+        if (laszip_close_writer(lz) != 0) {
+            laszip_CHAR* m = nullptr; laszip_get_error(lz, &m);
+            err = std::string("LASzip: close_writer: ") + (m ? m : "");
+            ok = false;
+        }
+        impl_->lz = nullptr;
+    }
+    if (ok && !append_evlrs(impl_->path, impl_->meta.evlrs)) {
+        err = "LasChunkWriter: append_evlrs failed";
+        ok = false;
+    }
+    if (ok) {
+        const PointCloud& meta = impl_->meta;
+        const bool ext = (meta.point_format & 0x3F) >= 6;
+        double mm[6] = {0, 0, 0, 0, 0, 0};
+        if (impl_->has_minmax) {
+            for (int c = 0; c < 3; ++c) {
+                mm[c * 2 + 0] = (double)impl_->hi[c] * meta.scale[c] + meta.offset[c];
+                mm[c * 2 + 1] = (double)impl_->lo[c] * meta.scale[c] + meta.offset[c];
+            }
+        }
+        uint32_t ln = (ext || impl_->written_n >= (1ull << 32)) ? 0 : (uint32_t)impl_->written_n;
+        uint64_t en = meta.version_minor >= 4 ? impl_->written_n : 0;
+        uint32_t br[5]; memcpy(br, impl_->by_ret, sizeof br);
+        uint64_t eb[15]; memcpy(eb, impl_->ext_by_ret, sizeof eb);
+        uint64_t wave = meta.hdr_waveform_start;
+        if (wave && meta.version_minor >= 3) {
+            uint64_t pos = 0;
+            if (evlr_position(impl_->path, "LASF_Spec", 65535, pos)) wave = pos;
+        }
+        if (impl_->preserve_hdr) {
+            const uint16_t m = meta.hdr_mask;
+            for (int k = 0; k < 6; ++k) if (m >> k & 1) mm[k] = meta.hdr_minmax[k];
+            if (m >> 6 & 1) ln = meta.hdr_legacy_n;
+            if (m >> 7 & 1) memcpy(br, meta.hdr_by_ret, sizeof br);
+            if (m >> 8 & 1) memcpy(eb, meta.hdr_ext_by_ret, sizeof eb);
+            if (m >> 11 & 1) en = meta.hdr_ext_n;
+        }
+        FILE* fp = fopen(impl_->path.c_str(), "r+b");
+        ok = fp != nullptr;
+        auto put_at = [&](long off, const void* ptr, size_t sz) {
+            ok = ok && fseek(fp, off, SEEK_SET) == 0 && fwrite(ptr, 1, sz, fp) == sz;
+        };
+        put_at(107, &ln, 4);
+        put_at(111, br, 20);
+        put_at(179, mm, 48);
+        if (wave && meta.version_minor >= 3) put_at(227, &wave, 8);
+        if (meta.version_minor >= 4) {
+            put_at(247, &en, 8);
+            put_at(255, eb, 120);
+        }
+        if (fp && fclose(fp) != 0) ok = false;
+        if (!ok) err = "LasChunkWriter: header patch failed";
+    }
+    delete impl_;
+    impl_ = nullptr;
+    return ok;
 }
 
 } // namespace pcc

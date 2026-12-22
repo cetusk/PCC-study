@@ -517,9 +517,13 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
     std::array<BitEst, 32> zero_est{};
     std::array<BitEst, 32> hit_est{};
     std::array<BitEst, 32> top16_est{};
-    SymCod idx_lo(16, 16, 8, 4, 4);
-    SymCod idx_hi(MTF_K - 16, 16, 8, 4, 4);
+    const bool small_gps = (n < 32768);
+    SymCod idx_lo(16, small_gps ? 8 : 16, small_gps ? 4 : 8, 4, 4);
+    SymCod idx_hi(MTF_K - 16, small_gps ? 4 : 16, small_gps ? 4 : 8, 2, 2);
     int prev_slot = 0, prev_hit_h = 0;
+    // Near-MTF miss residual selector: on MTF miss, pick closest slot among top-8 recent diffs!
+    std::array<BitEst, 32> near_flag{};
+    SymCod near_slot(8, 8, 4, 2, 2);
 
     int64_t prev = 0, last_pulse_t = 0;
     int64_t dt_h[3] = {0, 0, 0};
@@ -619,9 +623,33 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
                     for (int e = 1; e < 4; ++e) if (ema[e] < ema[best]) best = e;
                     pred = cand[best];
                 }
+                // Near-MTF: if one of the top-8 MTF steps cuts residual by > 4 bits (e.g. jittered 200Hz clock),
+                // predict prev + mtf[near_k] instead of paying full 26-bit jump!
+                int nlim = std::min(8, mtf_len);
+                int use_near = 0, nslot = 0;
+                if (nlim > 0) {
+                    if constexpr (IS_ENC) {
+                        int64_t base_c = bit_cost_q8((int64_t)((uint64_t)v - (uint64_t)pred));
+                        int64_t best_c = base_c - (4 << 8); // require > 4 bits savings to beat ~3.5-bit flag+slot
+                        for (int k = 0; k < nlim; ++k) {
+                            int64_t pc = (int64_t)((uint64_t)prev + (uint64_t)mtf[k]);
+                            int64_t cc = bit_cost_q8((int64_t)((uint64_t)v - (uint64_t)pc));
+                            if (cc < best_c) { best_c = cc; use_near = 1; nslot = k; }
+                        }
+                    }
+                    int nctx = ((is_cont ? 1 : 0) << 4) | (prev_hit_h & 15);
+                    if constexpr (IS_ENC) rc.enc_bit(near_flag[(size_t)nctx].prob12(), use_near);
+                    else use_near = rc.dec_bit(near_flag[(size_t)nctx].prob12());
+                    near_flag[(size_t)nctx].update(use_near, 7);
+                    if (use_near) {
+                        nslot = near_slot.template code<Coder, IS_ENC>(rc, nslot, prev_slot & 7, prev_hit_h & 3, rtype & 1, is_cont ? 1 : 0);
+                        if (nslot >= nlim) nslot = nlim - 1;
+                        pred = (int64_t)((uint64_t)prev + (uint64_t)mtf[nslot]);
+                    }
+                }
                 int c0 = std::min(15, prev_k);
                 int c1 = (sgn_h & 15);
-                int c2 = (is_cont ? 4 : 0) | (rtype & 3);
+                int c2 = (use_near ? 4 : (is_cont ? 4 : 0)) | (rtype & 3);
                 int c3 = std::min(15, prev_pk);
                 err = cod.template code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)v - (uint64_t)pred), c0, c1, c2, c3);
                 if constexpr (!IS_ENC) {
@@ -758,10 +786,11 @@ inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>
     //   3: spatial 3D NN
     //   4: spatial 3D IDW
     //   5: causal Z-RLS (radar equation!) or same-pulse-first
-    int64_t ema[2][6];
+    int64_t ema[2][7];
     for (int r = 0; r < 2; ++r) {
         ema[r][0] = 950; ema[r][1] = 1020; ema[r][2] = 990;
         ema[r][3] = 1000; ema[r][4] = 980; ema[r][5] = 1020;
+        ema[r][6] = 1030; // zero-anchor (direct non-negative distribution coding!)
     }
 
     int64_t prev_t = 0;
@@ -823,17 +852,18 @@ inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>
             pred_rls = (t_mean_q8 >> 8) + (int64_t)(((__int128)dz * rls_szt) / rls_szz);
         }
 
-        int64_t cand[6] = {
+        int64_t cand[7] = {
             prev_t,
             prev_t + md,
             pred_mean,
             q.count > 0 ? q.nn_val : prev_t,
             q.count > 0 ? q.idw_val : prev_t,
-            pred_rls
+            pred_rls,
+            0
         };
         int reg = (q.count > 0) ? 1 : 0;
         int best = 0;
-        for (int e = 1; e < 6; ++e) {
+        for (int e = 1; e < 7; ++e) {
             if ((e == 3 || e == 4) && q.count == 0) continue;
             if (ema[reg][e] < ema[reg][best]) best = e;
         }
@@ -847,7 +877,7 @@ inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>
         int64_t err = cod.template code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)t_val - (uint64_t)pred), c0, c1, c2, c3);
         if constexpr (!IS_ENC) { t_val = (int64_t)((uint64_t)pred + (uint64_t)err); out[i] = (int64_t)((uint64_t)t_val + (uint64_t)ref_v); }
 
-        for (int e = 0; e < 6; ++e) {
+        for (int e = 0; e < 7; ++e) {
             if ((e == 3 || e == 4) && q.count == 0) continue;
             ema[reg][e] = (ema[reg][e] * 15 + bit_cost_q8(t_val - cand[e])) >> 4;
         }
