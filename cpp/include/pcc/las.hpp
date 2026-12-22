@@ -158,4 +158,40 @@ bool read_points_any(const std::string& path, std::vector<double>& xyz,
                      size_t& n, std::string& err, size_t max_points = 0,
                      int* src_bytes = nullptr);
 
+
+// Out-of-core streaming LAS/LAZ chunk reader (bounded RSS for 50M+ point tiles).
+class LasChunkReader {
+public:
+    LasChunkReader() = default;
+    ~LasChunkReader();
+    LasChunkReader(const LasChunkReader&) = delete;
+    LasChunkReader& operator=(const LasChunkReader&) = delete;
+
+    bool open(const std::string& path, PointCloud& meta, uint64_t& total_points,
+              std::string& err, size_t max_points = 0);
+    bool read_chunk(size_t max_n, PointCloud& chunk_pc, std::string& err);
+    void finish_meta(PointCloud& meta);
+    void close();
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Out-of-core streaming LAS/LAZ chunk writer (supports full-file exact & BBox subset writes).
+class LasChunkWriter {
+public:
+    LasChunkWriter() = default;
+    ~LasChunkWriter();
+    LasChunkWriter(const LasChunkWriter&) = delete;
+    LasChunkWriter& operator=(const LasChunkWriter&) = delete;
+
+    bool open(const std::string& path, const PointCloud& meta, uint64_t expected_n,
+              bool preserve_hdr, std::string& err);
+    bool write_chunk(const PointCloud& chunk_pc, std::string& err);
+    bool close(std::string& err);
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 } // namespace pcc

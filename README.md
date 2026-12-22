@@ -1,7 +1,7 @@
 # PCC-study — 3D 点群の可逆圧縮の研究と符号器 PCC3 の実装
 
-実運用データ（航空 LiDAR・車載 LiDAR・地上型スキャナ・三角測量スキャナ）を対象に、
-「どこにビットが使われているか」を実測し、そこから設計した完全可逆・決定論的の点群符号器 **PCC3 v3** と、
+実運用データ（航空 LiDAR・車載 LiDAR・地上型スキャナ・三角測量スキャナ・RGB/法線点群）を対象に、
+「どこにビットが使われているか」を実測し、そこから設計した完全可逆・決定論的の点群符号器 **PCC3 v4** と、
 研究の成果をまとめた論文 4 本を置いている。
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
@@ -15,26 +15,25 @@
 | 2026-09 | [Lossless Coding of Airborne LiDAR Attributes in a Geometry-Derived Order](paper/coding.pdf) | 容器が幾何を先に復号する性質を使い、座標だけで決まる順序と予測子を副情報なしで使う |
 | 2026-09 | [A Representation Normalization Layer for Point Cloud Compression](paper/pcc.pdf) | 符号化の前段に置く可逆写像の族と、恒等写像を含む実測選択による非劣化保証（自前容器 PCC2 を含む） |
 | 2026-09 | [Input Order Is an Uncontrolled Variable in Lossless Point Cloud Compression Benchmarks](paper/order.pdf) | 点の並びが可逆符号器の比較を左右することを、8 通りの順序・4 符号器・17 ファイルの 41 ブロック（計 324 行）で示す |
-| 2026-12 | [Ray-Coupled Context Mixing and Physical-DAG Streaming for Bit-Exact Point Cloud Compression](paper/pcc3.pdf) | **PCC3 v3**: 純整数固定小数点ロジスティック文脈混合・光線結合条件付き座標復号（RCCD-MoE）・KD 木不要の物理因果 DAG コンテナ・決定性マルチコア並列・高速プロファイル・誤差上限保証 (`--eps`) の理論と全実測 |
+| 2026-12 | [Ray-Coupled Context Mixing and Physical-DAG Streaming for Bit-Exact Point Cloud Compression](paper/pcc3.pdf) | **PCC3 v4**: 純整数固定小数点ロジスティック文脈混合・光線結合条件付き座標復号（RCCD-MoE）・2 変数因果平面 RLS・アウトオブコアストリーミング＆3D BBox 空間索引・順序破棄（`--order-free`）・決定性マルチコア並列・高速プロファイル・誤差上限保証（`--eps`）の理論と全実測 |
 
 ---
 
-## 主な結果（PCC3 v3、2026-12-22）
+## 主な結果（PCC3 v4、2026-12-23）
 
-すべての数値は **点の次元・ExtraBytes・VLR・EVLR・ヘッダまで完全保存したうえでの実測値** である（8 vCPU / 50 GB RAM / GCC 13.3 / `-O3 -march=x86-64 -fwrapv -ffp-contract=off`、GPU・外部学習重みなし）。詳細および負の結果の記録は [paper/pcc3.pdf](paper/pcc3.pdf)・[docs/pcc3_theory_and_results.md](docs/pcc3_theory_and_results.md) を参照。
+すべての数値は **点の次元・ExtraBytes・VLR・EVLR・ヘッダまで完全保存したうえでの実測値** である（8 vCPU / 50 GB RAM / GCC 13.3 & Clang 18.1 / `-O3 -march=x86-64 -fwrapv -ffp-contract=off`、GPU・外部学習重みなし）。詳細および負の結果の記録は [paper/pcc3.pdf](paper/pcc3.pdf)・[docs/pcc3_theory_and_results.md](docs/pcc3_theory_and_results.md) を参照。
 
-### フル 4,929 万点 AHN4 タイル（`439.74 MB` LAZ = `71.369 bpp`）
+### フル 4,929 万点 AHN4 タイル（`439.74 MB` LAZ = `71.369 bpp`）— アウトオブコア＆空間部分復号
 
-`--chunk 500000 --threads 8`（99 チャンク）、全 49,292,437 点で往復検証済み。
+真のアウトオブコア・ストリーミング I/O（`LasChunkReader` / `LasChunkWriter`）により、全 49,292,437 点の往復検証を **ピーク RSS 411–478 MB（従来比 21–25× 削減）** で完走。
 
-| モード | サイズ | bpp | 元 LAZ 比 | 符号化 | 復号 | 検証 |
+| モード | サイズ | bpp | 元 LAZ 比 | 符号化 / 復号 | ピーク RSS | 検証 |
 |---|---:|---:|---:|---:|---:|---|
-| **PCC3 v3 `max-8t`（完全可逆）** | **286.73 MB** | **46.536** | **−34.80% (−153.0 MB)** | 77.33s | 62.58s | `verified OK` |
-| **PCC3 v3 `fast-8t`（完全可逆）** | **303.38 MB** | **49.238** | **−31.01% (−136.4 MB)** | **21.87s** (2.25M/s) | **23.34s** (2.11M/s) | `verified OK` |
-| `max-8t --eps 0.004` (4mm, 属性可逆) | 253.19 MB | 41.092 | −42.42% | 70.42s | — | `verified OK` |
-| `max-8t --eps 0.008` (8mm, 属性可逆) | 243.49 MB | 39.518 | −44.63% | 69.79s | — | `verified OK` |
-| `max-8t --eps 0.016` (16mm, 属性可逆) | 231.60 MB | 37.587 | −47.33% | 67.16s | — | `verified OK` |
-| `max-8t --eps 0.032` (32mm, 属性可逆) | **219.18 MB** | **35.573** | **−50.16% (−220.6 MB)** | 64.94s | — | `verified OK` |
+| **v4 `max-8t`（完全可逆, `chunk=500k`）** | **286.28 MB** | **46.463** | **−34.90% (−153.5 MB)** | 221.5s / 161.9s | **477.9 MB** (`pack+verify`) / **353.6 MB** (`unpack`) | `verified OK` |
+| **v4 `fast-8t`（完全可逆, `chunk=250k`）** | **303.26 MB** | **49.217** | **−31.04% (−136.5 MB)** | **99.7s / 68.8s** | **410.9 MB** (`pack+verify`) / **343.6 MB** (`unpack`) | `verified OK` |
+| `max-8t --eps 0.004..0.032` (4–32mm, 属性可逆) | 253.2–**219.2 MB** | 41.09–**35.57** | −42.4%〜**−50.2%** | 70.4–64.9s | — | `verified OK` |
+| **`pcc3 info`（フッター BBox 索引読込）** | — | — | — | **3.9 ms** | < 10 MB | チャンク復号ゼロ |
+| **`pcc3 unpack --bbox`（50×50m 空間抽出）** | 107,698 点 | — | — | **15.37s** (**10.5× 高速**) | **353.3 MB** | 11/99 チャンクのみ復号 |
 
 ### 200 万点 × 6 ALS タイル完全可逆（全列・VLR/EVLR・ExtraBytes 込み）
 
@@ -49,26 +48,30 @@
 | **`red-rocks`** (13列) | 20.857 | **18.404** (6.02s / 4.15s) | **18.525** (1.30s / 0.92s) | 19.097 (0.37s / **0.47s**) | **−11.76%** | **8.7×** |
 | **`autzen-2023`** (13列) | 86.496 | **79.134** (11.1s / 11.1s) | **79.121** (2.86s / 2.47s) | 83.118 (1.01s / **0.94s**) | **−8.51%** | **11.8×** |
 
-- **車載 LiDAR（KITTI `drive_0001`, 108 frame / 13,178,862 点）**: 入力順序を完全保存したまま幾何 **`14.470 bpp`**（17.90s、ピーク RAM 27.8 MB、108/108 `rt=OK`）。フルファイル（`000000.bin`）は **`19.230 bpp`** で元の `.bin` と SHA-256 完全一致。
-- **地上型 LiDAR（Würzburg RIEGL VZ-400 `lecturehall`, 200 万点）**: **`43.159 bpp`**（`max-1t`, ピーク RAM 451 MB, `rt=OK det=OK`）。
+### 車載 LiDAR・地上型 TLS・RGB/法線点群（順序保存 & `--order-free`）
+
+- **車載 LiDAR（KITTI `drive_0001`, 108 frame / 13,178,862 点）**: 順序保存のまま幾何 **`14.470 bpp`**（17.90s、ピーク RAM 27.8 MB、108/108 `rt=OK`）。フルファイル（`000000.bin`）は **`19.230 bpp`** で元の `.bin` と SHA-256 完全一致。
+- **地上型 TLS（Würzburg RIEGL VZ-400 `lecturehall`, 200 万点）**: 2 変数因果平面 RLS により単一チャンク **`42.619 bpp`**（ピーク RAM 200 MB）、8 チャンク並列 (`250k`, 8t) でも **`45.516 bpp`**（復号 `2.31s`）。
+- **RGB＋強度付き公開 LiDAR（Zenodo）**: `flexigrobots_l1.laz`（2M 点・RGB+Int）**`57.448 bpp`**（LAZ 比 `−6.51%`）、`tava.laz`（2M 点・RGB+Int+NIR）**`79.408 bpp`**（LAZ 比 `−7.09%`）。
+- **順序破棄モード（`--order-free`: `Octree-Mix`＋Morton 順属性）**: `posidonia.laz`（RGB＋法線 3 列）で順序保存 `78.78 bpp` → **`62.64 bpp`（`−20.5%`、符号化 `1.47×` 高速化）**、全点＋全属性マルチセット完全一致。
 
 ---
 
-## 仕組みの要約（PCC3 v3）
+## 仕組みの要約（PCC3 v4）
 
 - **因子分解コンテキスト混合 (`mixer_coder.hpp`)**: 残差を「0 判定・符号・桁数 $k$・上位仮数部・デッドゾーン下位ビット」に分離し、純整数固定小数点の 6 入力 `LogisticMixer<6>`＋`SseTable`（`--profile max`）または軽量線形ブレンド（`--profile fast`）で符号化する。
-- **光線結合条件付き座標復号 (`geom_rccd.hpp`)**: 入力順序を一切変えず、ALS 複数戻りでは $Z \to (X, Y)$ を同一光線上で予測、回転 LiDAR では支配水平軸 $v_0 \to v_1 \to Z$ を前リング方位角バッファと円錐モデルで予測する。純整数 3-Shear 可逆回転 (`IntRot3`)・軸別差分 GCD・レート最適バックポインタ・2 層 DSM/DTM 空間ハッシュ（~2.5 MB）を対数ビットコスト EMA でオンライン選択する。
-- **KD 木不要の物理因果 DAG コンテナ (`attr_pcc3.hpp`, `pcc3_container.hpp`)**: `bit_fields` → `gps_time`（2 階層 256 スロット MTF＋有理クロック PLL）→ 幾何 → `classification`（空間近傍＋地上高）→ `RGB`（可逆 `YCoCg-R`＋$|e_Y|$ エッジ文脈）→ `NIR`・`intensity`（$Z$-RLS）・`Reflectance`・ExtraBytes を $O(N)$ 空間ハッシュのみで処理する。
-- **決定性チャンク並列と誤差上限保証 (`--chunk`, `--threads`, `--eps`)**: 点群を独立チャンクに分割して並列符号化・復号し、スレッド数によらずビット列が完全一致する。`--eps <m>` 指定時は奇数ステップ $q_a = 2\lfloor\frac{\varepsilon/\sqrt{3}}{s_a}\rfloor + 1$ による整数丸め量子化で全点 $\|\hat{\mathbf{x}}_i - \mathbf{x}_i\|_2 \le \varepsilon$ を保証しつつ、全属性・ヘッダ・VLR/EVLR をビット完全のまま保持する。
+- **光線結合条件付き座標復号＋2 変数平面 RLS (`geom_rccd.hpp`)**: ALS 複数戻りでは $Z \to (X, Y)$、回転 LiDAR では支配水平軸 $v_0 \to v_1 \to Z$ を予測。純 `__int128` 2 変数因果平面 RLS・純整数 3-Shear 可逆回転 (`IntRot3`)・軸別差分 GCD・2 層 DSM/DTM 空間ハッシュを対数ビットコスト EMA でオンライン選択する。
+- **順序破棄モード (`geom_octree_mix.hpp`)**: `--order-free` 指定時は 18 近傍対角勾配＋3 軸平面モード＋IDCM の `Octree-Mix` で幾何を符号化し、全属性を正確な復号順（Morton/BFS 順）に並べ替えて物理 DAG 属性符号器で圧縮する。
+- **アウトオブコア・ストリーミング & 空間 BBox 索引 (`pcc3_container.hpp`, `las.cpp`, `frame.cpp`)**: v4 フッター形式により、チャンクごとの厳密 3D BBox とファイルオフセットを記録。大規模 LAS/LAZ の 1 パス並列ストリーミング圧縮・復号・検証（ピーク RSS < 500 MB）、`pcc3 info`（3.9 ms）、`unpack --bbox` 空間部分復号、`.ply` バイナリ出力、誤差上限保証（`--eps`）を一貫して提供する。
 
 ---
 
 ## 検証と再現性
 
 - **自動検証スイート** `python/verify_pcc3_suite.py`:
-  - **ISA 独立性**: `-march=x86-64` と `-march=native` の出力 SHA-256 完全一致（8 ファイル × 2 プロファイル＋4 `--eps` = **20/20 PASS**）
-  - **スレッド独立性**: `--threads 1 == 4 == 8` の出力 SHA-256 完全一致（`max`・`fast` とも **PASS**）
-  - **形式完全往復**: LAS / VLR / EVLR / ExtraBytes 全欄照合、KITTI `.bin` 生バイト SHA-256 一致、`--eps` 誤差上限検証（**ALL PASS**）
+  - **4-Way クロスコンパイラ＆ISA 独立性**: GCC 13.3（`x86-64`, `native`）× Clang 18.1（`x86-64`, `native`）の全 4 ビルドで SHA-256 完全一致（**22/22 PASS**）
+  - **スレッド独立性（ストリーミング）**: `--threads 1 == 4 == 8` の出力 SHA-256 完全一致（`max`・`fast` とも **PASS**）
+  - **空間 BBox 部分復号・`--order-free`・PLY・LAS/EVLR・KITTI `.bin`・`--eps`**: **ALL PASS**
 - **復号時 `libm` ゼロ**: 復号経路は純整数演算のみで、浮動小数点や標準数学ライブラリに依存しない。既定の命令セットは `x86-64`。
 
 ---
@@ -83,9 +86,9 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
 export LD_LIBRARY_PATH=$HOME/tools/laszip-install/lib:$LD_LIBRARY_PATH
 
-# ISA 独立性検証用（-march=native ビルド）
-cmake -S . -B build_native -G Ninja -DCMAKE_BUILD_TYPE=Release -DPCC_MARCH=native
-ninja -C build_native pcc3
+# クロスコンパイラ・クロス ISA 検証用ビルド
+cmake -S . -B build_native -G Ninja -DCMAKE_BUILD_TYPE=Release -DPCC_MARCH=native && ninja -C build_native pcc3
+cmake -S . -B build_clang  -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ && ninja -C build_clang pcc3
 ```
 
 ---
@@ -93,16 +96,21 @@ ninja -C build_native pcc3
 ## 使い方
 
 ```bash
-# 最高圧縮（完全可逆・決定性マルチスレッド・往復自己検証つき）
+# 最高圧縮（大規模 LAS/LAZ は自動でアウトオブコア・ストリーミング実行・往復自己検証つき）
 ./cpp/build/pcc3 pack   input.laz output.pcc3 --profile max  --chunk 500000 --threads 8 --verify
 
-# 高速プロファイル（200 万点/秒超・完全可逆）
-./cpp/build/pcc3 pack   input.laz output.pcc3 --profile fast --chunk 500000 --threads 8 --verify
+# 高速プロファイル（省メモリ＆高速往復・完全可逆）
+./cpp/build/pcc3 pack   input.laz output.pcc3 --profile fast --chunk 250000 --threads 8 --verify
+
+# 順序破棄モード（RGB/法線など時間属性のない空間点群に最適・マルチセット完全可逆）
+./cpp/build/pcc3 pack   input.laz output.pcc3 --order-free --verify
 
 # 誤差上限保証モード（例: 全点 3D ユークリッド誤差 <= 8mm、属性は完全可逆）
 ./cpp/build/pcc3 pack   input.laz output.pcc3 --profile max  --chunk 500000 --threads 8 --eps 0.008 --verify
 
-# 復号・単体検証・自動検証スイート
+# O(1) 空間索引確認・BBox 部分復号・全点復号（LAS/LAZ/KITTI/PLY）・自動検証スイート
+./cpp/build/pcc3 info   output.pcc3 --chunks
+./cpp/build/pcc3 unpack output.pcc3 subset.laz --threads 8 --bbox xmin,ymin,zmin,xmax,ymax,zmax
 ./cpp/build/pcc3 unpack output.pcc3 restored.laz --threads 8
 ./cpp/build/pcc3 verify input.laz --profile fast --chunk 250000 --threads 8
 python3 python/verify_pcc3_suite.py
@@ -113,19 +121,14 @@ python3 python/verify_pcc3_suite.py
 | オプション | 内容 |
 |---|---|
 | `--profile max\|fast` | `max`（既定）: ロジスティック文脈混合＋SSE による最高圧縮 / `fast`: 軽量ブレンドによる高速符号化・復号 |
-| `--chunk N` | チャンク点数（`0` で単一チャンク、未指定時は 250 万点超で自動 100 万点分割） |
+| `--chunk N` | チャンク点数（`0` で単一チャンク、未指定時は大規模点群で自動分割） |
 | `--threads T` | 並列スレッド数（出力ビット列は `T` によらず完全一致） |
+| `--order-free` | 順序破棄モード（`Octree-Mix` 幾何＋Morton 順属性、全点＋全属性マルチセット完全一致） |
 | `--eps M` | 3D ユークリッド誤差上限 [m]。属性・VLR/EVLR・ヘッダは完全可逆のまま保持 |
+| `--bbox x0,y0,z0,x1,y1,z1` | `unpack` 時にフッターの 3D BBox 索引を使い交差チャンクのみ選択復号・厳密フィルタ |
+| `--stream` / `--no-stream` | LAS/LAZ のアウトオブコア・ストリーミング I/O の強制有効化・無効化 |
 | `--max N` | 先頭 `N` 点のみ処理（ベンチマーク・検証用） |
-| `--verify` | `pack` 直後に復号し全列（または誤差上限＋属性完全一致）を照合する |
-
-ベンチマーク用バイナリ
-
-```bash
-./cpp/build/pcc3_bench_full  input.laz --max 2000000 --breakdown
-./cpp/build/pcc3_bench_geom  input.laz --max 200000
-./cpp/build/pcc3_bench_scale --kitti-dir /path/to/velodyne_points/data --frames 108
-```
+| `--verify` | `pack` 直後に復号し全列（または誤差上限＋属性／マルチセット）を照合する |
 
 ---
 
@@ -133,12 +136,12 @@ python3 python/verify_pcc3_suite.py
 
 ```
 cpp/
-  include/pcc3/  PCC3 v3 本体（mixer_coder・geom_rccd・geom_octree_mix・geom_kitti_seq・attr_pcc3・pcc3_container）
-  include/pcc/   共通 I/O・Frame・LAS/LAZ・旧 PCC2 対照実装
+  include/pcc3/  PCC3 v4 本体（mixer_coder・geom_rccd・geom_octree_mix・geom_kitti_seq・attr_pcc3・pcc3_container）
+  include/pcc/   共通 I/O・ストリーミング LAS/LAZ・PLY 書出・Frame・旧 PCC2 対照実装
   src/           CLI (`pcc3`, 対照用 `pccnorm`)・ベンチマーク実装
   tests/fixtures/  回帰試験用データ
 paper/           論文 4 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf）
-docs/            PCC3 v3 詳細検証記録（pcc3_theory_and_results.md）
+docs/            PCC3 v4 詳細検証記録（pcc3_theory_and_results.md）
 python/          自動検証スイート（verify_pcc3_suite.py）およびベンチマークスクリプト
 scripts/         環境構築（setup.sh）
 data/            サンプルデータ（git 管理外）

@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#endif
 #include <set>
 
 namespace pcc {
@@ -582,6 +585,216 @@ static bool get_grid_cols(const Frame& f, std::vector<GridCol>& out) {
             if (!get(e, p, c.neg_zero[j])) return false;
         out.push_back(std::move(c));
     }
+    return true;
+}
+
+
+bool frame_from_las_no_grid(const PointCloud& pc, Frame& f, std::string& err) {
+    f = Frame{};
+    f.n = pc.n;
+    f.source_kind = "las";
+    f.source_bytes = pc.src_bytes;
+    f.geom_repr = "int";
+    for (int i = 0; i < 3; ++i) {
+        f.scale[i] = pc.scale[i]; f.offset[i] = pc.offset[i];
+        f.coldiv_scale[i] = pc.scale[i]; f.coldiv_offset[i] = pc.offset[i];
+    }
+    f.geom[0] = "X"; f.geom[1] = "Y"; f.geom[2] = "Z";
+    auto add_geom = [&](const char* nm, const std::vector<int32_t>& s) {
+        ColSpec c; c.name = nm; c.ftype = FType::I32; c.role = Role::Geometry;
+        f.schema.push_back(c);
+        std::vector<int64_t> v(pc.n);
+        for (size_t i = 0; i < pc.n; ++i) v[i] = s[i];
+        f.col[nm] = std::move(v);
+    };
+    add_geom("X", pc.X); add_geom("Y", pc.Y); add_geom("Z", pc.Z);
+    for (const auto& nm : pc.order) {
+        auto it = pc.fields.find(nm);
+        if (it == pc.fields.end()) continue;
+        ColSpec c; c.name = nm; c.ftype = it->second.ftype;
+        c.role = (nm == "gps_time") ? Role::Time : Role::Attribute;
+        c.is_extra = it->second.is_extra;
+        f.schema.push_back(c);
+        if (it->second.is_const) f.col[nm].from_const(it->second.cval, pc.n);
+        else f.col[nm] = it->second.v;
+    }
+    (void)err;
+    return true;
+}
+
+bool frame_to_las_chunk(const Frame& fin, PointCloud& pc, std::string& err) {
+    Frame tmp;
+    const Frame* fp = &fin;
+    if (!fin.coldiv.empty()) { tmp = fin; restore_column_grid(tmp); fp = &tmp; }
+    const Frame& f = *fp;
+    pc = PointCloud{};
+    pc.n = (size_t)f.n;
+    for (int i = 0; i < 3; ++i) { pc.scale[i] = f.scale[i]; pc.offset[i] = f.offset[i]; }
+    const Col* g[3];
+    for (int i = 0; i < 3; ++i) {
+        g[i] = f.get(f.geom[i]);
+        if (!g[i]) { err = "Missing geom col: " + f.geom[i]; return false; }
+    }
+    pc.X.resize(pc.n); pc.Y.resize(pc.n); pc.Z.resize(pc.n);
+    for (size_t i = 0; i < pc.n; ++i) {
+        pc.X[i] = (int32_t)(*g[0])[i];
+        pc.Y[i] = (int32_t)(*g[1])[i];
+        pc.Z[i] = (int32_t)(*g[2])[i];
+    }
+    for (const auto& s : f.schema) {
+        if (s.role == Role::Geometry) continue;
+        Field fl; fl.ftype = s.ftype; fl.is_extra = s.is_extra;
+        auto it = f.col.find(s.name);
+        if (it == f.col.end()) { err = "Missing col: " + s.name; return false; }
+        if (it->second.w == 0) { fl.is_const = true; fl.cval = it->second.base; }
+        else fl.v = it->second.to_vector();
+        pc.order.push_back(s.name);
+        pc.fields[s.name] = std::move(fl);
+    }
+    return true;
+}
+
+void frame_las_envelope(const PointCloud& meta, std::vector<uint8_t>& out_env) {
+    Frame tmp;
+    put_envelope(meta, tmp);
+    out_env = std::move(tmp.envelope);
+}
+
+bool frame_las_meta_from_envelope(const std::vector<uint8_t>& env,
+                                  const double scale[3], const double offset[3],
+                                  uint64_t n, PointCloud& pc, std::string& err) {
+    Frame f;
+    f.n = 0;
+    f.source_kind = "las";
+    f.envelope = env;
+    for (int i = 0; i < 3; ++i) {
+        f.scale[i] = scale[i]; f.offset[i] = offset[i];
+        f.geom[i] = (i == 0 ? "X" : (i == 1 ? "Y" : "Z"));
+        f.col[f.geom[i]] = Col{};
+    }
+    if (!frame_to_las(f, pc, err)) return false;
+    pc.n = (size_t)n;
+    return true;
+}
+
+bool frame_to_ply(const Frame& fin, const std::string& path, std::string& err) {
+    Frame tmp;
+    const Frame* fp = &fin;
+    if (!fin.coldiv.empty()) { tmp = fin; restore_column_grid(tmp); fp = &tmp; }
+    const Frame& f = *fp;
+    const size_t n = (size_t)f.n;
+
+    std::vector<GridCol> gc;
+    if (!f.envelope.empty() && f.envelope.size() >= 4 && memcmp(f.envelope.data(), "FGRD", 4) == 0) {
+        if (!get_grid_cols(f, gc)) { err = "PLY: invalid FGRD envelope"; return false; }
+    }
+    const Col* g[3] = {f.get(f.geom[0]), f.get(f.geom[1]), f.get(f.geom[2])};
+    if (!g[0] || !g[1] || !g[2]) { err = "PLY: missing geometry columns"; return false; }
+
+    // Determine per-axis PLY property type: float32 if schema says F32, else float64
+    bool is_f32[3] = {false, false, false};
+    for (int c = 0; c < 3; ++c) {
+        const ColSpec* sp = f.spec(f.geom[c]);
+        if (sp && sp->ftype == FType::F32) is_f32[c] = true;
+        else if (f.geom_repr == "f32bits") is_f32[c] = true;
+    }
+
+    // Collect optional non-geometry attributes
+    struct ExtraOut { std::string name; const Col* col; FType ftype; const char* ply_t; int sz; };
+    std::vector<ExtraOut> attrs;
+    for (const auto& sp : f.schema) {
+        if (sp.role == Role::Geometry) continue;
+        const Col* c = f.get(sp.name);
+        if (!c) continue;
+        const char* pt = "double"; int sz = 8;
+        switch (sp.ftype) {
+            case FType::U8:  pt = "uchar";  sz = 1; break;
+            case FType::I8:  pt = "char";   sz = 1; break;
+            case FType::U16: pt = "ushort"; sz = 2; break;
+            case FType::I16: pt = "short";  sz = 2; break;
+            case FType::U32: pt = "uint";   sz = 4; break;
+            case FType::I32: pt = "int";    sz = 4; break;
+            case FType::F32: pt = "float";  sz = 4; break;
+            default:         pt = "double"; sz = 8; break;
+        }
+        attrs.push_back({sp.name, c, sp.ftype, pt, sz});
+    }
+
+    FILE* out = fopen(path.c_str(), "wb");
+    if (!out) { err = "PLY: cannot open for write: " + path; return false; }
+    fprintf(out, "ply\nformat binary_little_endian 1.0\nelement vertex %zu\n", n);
+    const char* axnm[3] = {"x", "y", "z"};
+    for (int c = 0; c < 3; ++c)
+        fprintf(out, "property %s %s\n", is_f32[c] ? "float" : "double", axnm[c]);
+    for (const auto& a : attrs)
+        fprintf(out, "property %s %s\n", a.ply_t, a.name.c_str());
+    fprintf(out, "end_header\n");
+
+    // Precompute neg_zero sets for exact -0.0 restoration
+    const GridCol* gcol[3] = {nullptr, nullptr, nullptr};
+    std::vector<size_t> nz_pos(3, 0);
+    for (int c = 0; c < 3; ++c) {
+        for (const auto& q : gc) if (q.name == f.geom[c]) gcol[c] = &q;
+    }
+
+    std::vector<uint8_t> row_buf;
+    size_t row_sz = (is_f32[0] ? 4 : 8) + (is_f32[1] ? 4 : 8) + (is_f32[2] ? 4 : 8);
+    for (const auto& a : attrs) row_sz += (size_t)a.sz;
+    const size_t BLOCK = 16384;
+    row_buf.resize(row_sz * std::min(n, BLOCK));
+
+    for (size_t base = 0; base < n; base += BLOCK) {
+        size_t cnt = std::min(BLOCK, n - base);
+        uint8_t* dst = row_buf.data();
+        for (size_t bi = 0; bi < cnt; ++bi) {
+            size_t i = base + bi;
+            for (int c = 0; c < 3; ++c) {
+                int64_t val = (*g[c])[i];
+                if (gcol[c]) {
+                    const double p10 = gcol[c]->dec_exp >= 0 ? exact_pow10(gcol[c]->dec_exp) : 0.0;
+                    double dv = gcol[c]->dec_exp >= 0 ? ((double)val / p10) : ((double)val * gcol[c]->step);
+                    bool is_nz = false;
+                    if (f.fid.exact && nz_pos[c] < gcol[c]->neg_zero.size() && gcol[c]->neg_zero[nz_pos[c]] == i) {
+                        is_nz = true; ++nz_pos[c];
+                    }
+                    if (is_f32[c]) {
+                        float fv = is_nz ? -0.0f : (float)dv;
+                        memcpy(dst, &fv, 4); dst += 4;
+                    } else {
+                        double rv = is_nz ? -0.0 : dv;
+                        memcpy(dst, &rv, 8); dst += 8;
+                    }
+                } else if (f.geom_repr == "int") {
+                    double dv = (double)val * f.scale[c] + f.offset[c];
+                    if (is_f32[c]) { float fv = (float)dv; memcpy(dst, &fv, 4); dst += 4; }
+                    else { memcpy(dst, &dv, 8); dst += 8; }
+                } else if (is_f32[c]) {
+                    uint32_t b = (uint32_t)val;
+                    memcpy(dst, &b, 4); dst += 4;
+                } else {
+                    uint64_t b = (uint64_t)val;
+                    memcpy(dst, &b, 8); dst += 8;
+                }
+            }
+            for (const auto& a : attrs) {
+                int64_t v = (*a.col)[i];
+                switch (a.ftype) {
+                    case FType::U8:  { uint8_t  x = (uint8_t)v;  memcpy(dst, &x, 1); dst += 1; break; }
+                    case FType::I8:  { int8_t   x = (int8_t)v;   memcpy(dst, &x, 1); dst += 1; break; }
+                    case FType::U16: { uint16_t x = (uint16_t)v; memcpy(dst, &x, 2); dst += 2; break; }
+                    case FType::I16: { int16_t  x = (int16_t)v;  memcpy(dst, &x, 2); dst += 2; break; }
+                    case FType::U32: { uint32_t x = (uint32_t)v; memcpy(dst, &x, 4); dst += 4; break; }
+                    case FType::I32: { int32_t  x = (int32_t)v;  memcpy(dst, &x, 4); dst += 4; break; }
+                    case FType::F32: { uint32_t x = (uint32_t)v; memcpy(dst, &x, 4); dst += 4; break; }
+                    default:         { uint64_t x = (uint64_t)v; memcpy(dst, &x, 8); dst += 8; break; }
+                }
+            }
+        }
+        if (fwrite(row_buf.data(), row_sz, cnt, out) != cnt) {
+            fclose(out); err = "PLY: short write"; return false;
+        }
+    }
+    if (fclose(out) != 0) { err = "PLY: close failed"; return false; }
     return true;
 }
 

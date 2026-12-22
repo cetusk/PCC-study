@@ -344,7 +344,9 @@ public:
     static constexpr uint8_t MAGIC = 0xC3;
 
     // Encode unordered multiset of (X, Y, Z) -> bitstream (lossless multiset).
-    static std::vector<uint8_t> encode_set(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n) {
+    static std::vector<uint8_t> encode_set(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
+                                           std::vector<uint32_t>* out_perm = nullptr) {
+        if (out_perm) { out_perm->clear(); out_perm->reserve(n); }
         RangeEnc enc;
         enc.enc_raw(MAGIC, 8);
         if (n == 0) {
@@ -401,27 +403,35 @@ public:
 
         if (max_b == 0) {
             enc.enc_raw((uint64_t)n, 64);
+            if (out_perm) for (size_t i = 0; i < n; ++i) out_perm->push_back((uint32_t)i);
             return enc.finish();
         }
 
-        // Build deduplicated sorted point array + multiplicities
-        struct Pt { uint32_t x, y, z; uint32_t cnt; };
-        std::vector<Vec3u> raw(n);
+        // Build deduplicated sorted point array + multiplicities (+ original indices for out_perm!)
+        struct RawPt { uint32_t x, y, z, orig; };
+        struct Pt { uint32_t x, y, z; uint32_t cnt; uint32_t orig_beg; };
+        std::vector<RawPt> raw(n);
         for (size_t i = 0; i < n; ++i) {
             raw[i] = {(uint32_t)((uint64_t)(X[i] - xmin) / gx),
                       (uint32_t)((uint64_t)(Y[i] - ymin) / gy),
-                      (uint32_t)((uint64_t)(Z[i] - zmin) / gz)};
+                      (uint32_t)((uint64_t)(Z[i] - zmin) / gz),
+                      (uint32_t)i};
         }
         // Sort by exact BFS octree path (bit-interleaved from MSB max_b-1 down to 0)
-        std::sort(raw.begin(), raw.end(), [&](const Vec3u& a, const Vec3u& b) {
+        std::sort(raw.begin(), raw.end(), [&](const RawPt& a, const RawPt& b) {
             for (int d = max_b - 1; d >= 0; --d) {
                 uint32_t oa = (((a.x >> d) & 1u) << 2) | (((a.y >> d) & 1u) << 1) | ((a.z >> d) & 1u);
                 uint32_t ob = (((b.x >> d) & 1u) << 2) | (((b.y >> d) & 1u) << 1) | ((b.z >> d) & 1u);
                 if (oa != ob) return oa < ob;
             }
-            return false;
+            return a.orig < b.orig;
         });
 
+        std::vector<uint32_t> orig_idx;
+        if (out_perm) {
+            orig_idx.resize(n);
+            for (size_t i = 0; i < n; ++i) orig_idx[i] = raw[i].orig;
+        }
         std::vector<Pt> pts;
         pts.reserve(n);
         bool has_dups = false;
@@ -430,9 +440,10 @@ public:
             while (j < n && raw[j].x == raw[i].x && raw[j].y == raw[i].y && raw[j].z == raw[i].z) ++j;
             uint32_t cnt = (uint32_t)(j - i);
             if (cnt > 1) has_dups = true;
-            pts.push_back({raw[i].x, raw[i].y, raw[i].z, cnt});
+            pts.push_back({raw[i].x, raw[i].y, raw[i].z, cnt, (uint32_t)i});
             i = j;
         }
+        std::vector<RawPt>().swap(raw);
         enc.enc_raw(has_dups ? 1u : 0u, 1);
 
         // BFS level-by-level octree encoding
@@ -488,6 +499,9 @@ public:
                         if (rz > 0) enc.enc_raw((uint64_t)p.z & ((1ull << rz) - 1ull), rz);
                         if (has_dups) {
                             mdl.dup_coder.encode(enc, (int64_t)(p.cnt - 1), 0, 0, 0, 0);
+                        }
+                        if (out_perm) {
+                            for (uint32_t k = 0; k < p.cnt; ++k) out_perm->push_back(orig_idx[p.orig_beg + k]);
                         }
                         uint8_t ipm = (uint8_t)((ax ? 1 : 0) | (ay ? 2 : 0) | (az ? 4 : 0));
                         uint8_t ipp = (uint8_t)((ox ? 1 : 0) | (oy ? 2 : 0) | (oz ? 4 : 0));
@@ -629,8 +643,14 @@ public:
                     uint32_t cz = az ? ((nd.z << 1) | (o & 1u)) : nd.z;
                     if (d > 0) {
                         nxt.push_back({cx, cy, cz, c_beg[o], c_end[o], pmask});
-                    } else if (has_dups) {
-                        mdl.dup_coder.encode(enc, (int64_t)(pts[c_beg[o]].cnt - 1), 0, 0, 0, 0);
+                    } else {
+                        const Pt& lp = pts[c_beg[o]];
+                        if (has_dups) {
+                            mdl.dup_coder.encode(enc, (int64_t)(lp.cnt - 1), 0, 0, 0, 0);
+                        }
+                        if (out_perm) {
+                            for (uint32_t k = 0; k < lp.cnt; ++k) out_perm->push_back(orig_idx[lp.orig_beg + k]);
+                        }
                     }
                 }
             }

@@ -99,6 +99,17 @@ bool load_frame(const std::string& path, Frame& f, std::string& err, size_t max_
 // 封筒（'FGRD'）が持つ刻み・道順・-0.0 の位置から再生する。
 // 負のゼロまで含めてビット完全に戻る。
 bool frame_to_kitti_bin(const Frame& f, const std::string& path, std::string& err);
+
+// Streaming LAS chunk & envelope helpers (PCC3 v4 out-of-core I/O).
+bool frame_from_las_no_grid(const PointCloud& pc, Frame& f, std::string& err);
+bool frame_to_las_chunk(const Frame& f, PointCloud& pc, std::string& err);
+void frame_las_envelope(const PointCloud& meta, std::vector<uint8_t>& out_env);
+bool frame_las_meta_from_envelope(const std::vector<uint8_t>& env,
+                                  const double scale[3], const double offset[3],
+                                  uint64_t n, PointCloud& meta, std::string& err);
+
+// Binary little-endian PLY writer (exact bit-level restoration for FGRD / f32bits / f64bits / int).
+bool frame_to_ply(const Frame& f, const std::string& path, std::string& err);
 // 浮動小数の器の格子情報（封筒の FGRD）から、名前を挙げた列を外す。
 // 非可逆の量子化で幾何の刻みが変わったとき、古い刻みが残らないようにする。
 void drop_grid_cols(Frame& f, const std::vector<std::string>& names);

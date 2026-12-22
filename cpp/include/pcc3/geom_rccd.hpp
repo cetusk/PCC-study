@@ -1237,10 +1237,33 @@ private:
 
             int64_t dy_cur = y - ay;
             int64_t pred_z_rls = az_pt;
-            if (rls_sxx > rls_syy && rls_sxx > 64) {
-                pred_z_rls = az_pt + (int64_t)(((__int128)dx_cur * rls_sxz) / rls_sxx);
-            } else if (rls_syy > 64) {
-                pred_z_rls = az_pt + (int64_t)(((__int128)dy_cur * rls_syz) / rls_syy);
+            {
+                // Exact pure-integer 2-variable causal planar RLS: dz ~ a*dx + b*dy (Cramer's rule in __int128!)
+                // Automatically falls back to 1-variable dominant-axis RLS when collinear (e.g. bun000 dx=const).
+                __int128 sxx = rls_sxx, syy = rls_syy, sxy = rls_sxy, sxz = rls_sxz, syz = rls_syz;
+                while (sxx > ((__int128)1 << 38) || syy > ((__int128)1 << 38)) {
+                    sxx >>= 2; syy >>= 2; sxy >>= 2; sxz >>= 2; syz >>= 2;
+                }
+                __int128 det = sxx * syy - sxy * sxy;
+                bool well_cond = (sxx > 64 && syy > 64 && det > ((sxx * syy) >> 5) + 256 &&
+                                  sxx < (syy << 12) && syy < (sxx << 12));
+                if (well_cond) {
+                    __int128 num_a = syy * sxz - sxy * syz;
+                    __int128 num_b = sxx * syz - sxy * sxz;
+                    // Scale down if needed so num*d fits cleanly in __int128
+                    auto abs128 = [](__int128 v) { return v < 0 ? -v : v; };
+                    while (abs128(num_a) > ((__int128)1 << 80) || abs128(num_b) > ((__int128)1 << 80)) {
+                        num_a >>= 4; num_b >>= 4; det >>= 4;
+                    }
+                    if (det > 0) {
+                        __int128 dz_p = (num_a * (__int128)dx_cur + num_b * (__int128)dy_cur) / det;
+                        pred_z_rls = az_pt + clamp_i64((int64_t)dz_p, -(1LL << 40), (1LL << 40));
+                    }
+                } else if (rls_sxx > rls_syy && rls_sxx > 64) {
+                    pred_z_rls = az_pt + (int64_t)(((__int128)dx_cur * rls_sxz) / rls_sxx);
+                } else if (rls_syy > 64) {
+                    pred_z_rls = az_pt + (int64_t)(((__int128)dy_cur * rls_syz) / rls_syy);
+                }
             }
 
             const SpatialSurfaceHash& primary_hash = (rtype == 3) ? dtm_fine : dsm_fine;
@@ -1300,6 +1323,10 @@ private:
                     rls_sxz = (rls_sxz * 31) / 32 + (__int128)ddx * ddz;
                     rls_syy = (rls_syy * 31) / 32 + (__int128)ddy * ddy;
                     rls_syz = (rls_syz * 31) / 32 + (__int128)ddy * ddz;
+                    if (rls_sxx > ((__int128)1 << 56) || rls_syy > ((__int128)1 << 56)) {
+                        rls_sxx >>= 2; rls_sxy >>= 2; rls_sxz >>= 2;
+                        rls_syy >>= 2; rls_syz >>= 2;
+                    }
                 }
                 ++prim_cnt;
             }
