@@ -52,3 +52,16 @@ target_link_libraries(pccnorm pcc_core)
 
 add_executable(test_rangecoder tests/test_rangecoder.cpp)
 target_link_libraries(test_rangecoder pcc_core)
+
+# --- PCC3 targets ---
+add_executable(pcc3 src/pcc3_cli.cpp)
+target_link_libraries(pcc3 pcc_core)
+
+add_executable(pcc3_bench_geom src/pcc3_bench_geom.cpp)
+target_link_libraries(pcc3_bench_geom pcc_core)
+
+add_executable(pcc3_bench_scale src/bench_phase_b_scale.cpp)
+target_link_libraries(pcc3_bench_scale pcc_core)
+
+add_executable(pcc3_bench_full src/pcc3_bench_full.cpp)
+target_link_libraries(pcc3_bench_full pcc_core)
