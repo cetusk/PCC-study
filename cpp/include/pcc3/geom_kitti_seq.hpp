@@ -45,7 +45,7 @@ inline RigidTransformQ20 estimate_ego_motion_fast(
     double& init_yaw, double& init_tx, double& init_ty, double& init_tz) {
 
     // Subsample ~2048 well-ranged points from current frame
-    struct Sample { int64_t x, y, z, rho; int bkt; uint32_t az; };
+    struct Sample { int64_t x, y, z, rho, sl; uint32_t az; };
     std::vector<Sample> cur_s;
     cur_s.reserve(2048);
     size_t cstep = std::max<size_t>(1, cn / 2048);
@@ -53,15 +53,14 @@ inline RigidTransformQ20 estimate_ego_motion_fast(
         int64_t rho = isqrt128((__int128)cX[i] * cX[i] + (__int128)cY[i] * cY[i]);
         if (rho < 3000 || rho > 45000) continue;
         int64_t sl = (int64_t)(((__int128)cZ[i] << 16) / rho);
-        int bkt = (int)clamp_i64((sl >> 9) + 128, 0, 255);
         uint32_t az = az_bin_4096(cX[i], cY[i]);
-        cur_s.push_back({cX[i], cY[i], cZ[i], rho, bkt, az});
+        cur_s.push_back({cX[i], cY[i], cZ[i], rho, sl, az});
     }
 
-    // Subsample ~16384 points from prev frame for ultra-fast objective evaluation
+    // Subsample ~24576 points from prev frame for ultra-fast objective evaluation
     std::vector<int64_t> spX, spY, spZ;
-    size_t pstep = std::max<size_t>(1, pn / 16384);
-    spX.reserve(16384); spY.reserve(16384); spZ.reserve(16384);
+    size_t pstep = std::max<size_t>(1, pn / 24576);
+    spX.reserve(24576); spY.reserve(24576); spZ.reserve(24576);
     for (size_t i = 0; i < pn; i += pstep) {
         spX.push_back(pX[i]); spY.push_back(pY[i]); spZ.push_back(pZ[i]);
     }
@@ -69,15 +68,13 @@ inline RigidTransformQ20 estimate_ego_motion_fast(
     InterFrameGrid grid;
     auto eval_cost = [&](double yaw, double pitch, double roll, double tx, double ty, double tz) -> double {
         auto q = RigidTransformQ20::from_euler_t(yaw, pitch, roll, tx, ty, tz);
-        grid.build_from_prev(spX.data(), spY.data(), spZ.data(), spX.size(), q.R, q.T);
+        grid.build_from_prev(spX.data(), spY.data(), spZ.data(), spX.size(), q.R, q.T, false);
         double loss = 0.0;
-        int hits = 0;
         for (const auto& s : cur_s) {
-            int64_t pr = grid.query(s.bkt, s.az);
+            int64_t pr = grid.query_ray_rho(s.sl, s.az);
             if (pr > 100) {
                 int64_t e = std::abs(s.rho - pr);
                 loss += std::log2(1.0 + (double)std::min<int64_t>(e, 4000));
-                ++hits;
             } else {
                 loss += 13.0; // penalty for miss
             }

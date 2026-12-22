@@ -191,15 +191,41 @@ inline IntRot3 estimate_principal_rot(const int64_t* X, const int64_t* Y, const 
     return rot;
 }
 
-// Pure-integer spherical range buffer warped from previous frame (2 MB RAM, zero libm!)
+// Pure-integer 3D Warped Ray-Surface CSR + 3D Voxel Z-Hash from previous frame (zero libm!)
+// Solves 2D spherical ring-crossing parallax via exact sub-ring elevation interpolation + 3D voxel Z lookup.
 struct InterFrameGrid {
-    static constexpr int EL_BINS = 256;
     static constexpr int AZ_BINS = 2048;
-    std::vector<int32_t> rho_map; // 0 = empty
+    static constexpr uint32_t ZHASH_SZ = 1u << 16;
+    static constexpr uint32_t ZHASH_MASK = ZHASH_SZ - 1;
+    struct RayPt {
+        int32_t sl_q16;
+        int32_t rho;
+    };
+    struct ZVox {
+        int32_t cx = 0, cy = 0;
+        int64_t x = 0, y = 0, z = 0;
+        uint32_t tag = 0;
+    };
+    std::vector<uint32_t> col_off;
+    std::vector<RayPt> pts;
+    std::vector<ZVox> ztab;
+
+    static inline uint32_t zhash_key(int32_t cx, int32_t cy) {
+        uint64_t h = (uint64_t)(uint32_t)cx * 0x9E3779B97F4A7C15ull ^ ((uint64_t)(uint32_t)cy * 0xBF58476D1CE4E5B9ull);
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ull;
+        return (uint32_t)(h >> 32) & ZHASH_MASK;
+    }
 
     void build_from_prev(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
-                         const int32_t R_q20[9], const int32_t T[3]) {
-        rho_map.assign((size_t)EL_BINS * AZ_BINS, 0);
+                         const int32_t R_q20[9], const int32_t T[3], bool build_z = true) {
+        col_off.assign((size_t)AZ_BINS + 1, 0);
+        if (build_z) ztab.assign(ZHASH_SZ, ZVox{});
+
+        struct Tmp { uint16_t az; int32_t sl; int32_t rho; };
+        std::vector<Tmp> tmp;
+        tmp.reserve(n);
+
         for (size_t i = 0; i < n; ++i) {
             int64_t px = X[i], py = Y[i], pz = Z[i];
             int64_t wx = (int64_t)(((__int128)R_q20[0] * px + (__int128)R_q20[1] * py + (__int128)R_q20[2] * pz + (1 << 19)) >> 20) + T[0];
@@ -207,34 +233,100 @@ struct InterFrameGrid {
             int64_t wz = (int64_t)(((__int128)R_q20[6] * px + (__int128)R_q20[7] * py + (__int128)R_q20[8] * pz + (1 << 19)) >> 20) + T[2];
             int64_t rho = isqrt128((__int128)wx * wx + (__int128)wy * wy);
             if (rho <= 500 || rho > 2000000000LL) continue;
-            uint32_t az = az_bin_4096(wx, wy) >> 1; // [0..2047]
-            int64_t sl = (int64_t)(((__int128)wz << 16) / rho);
-            int bkt = (int)clamp_i64((sl >> 9) + 128, 0, EL_BINS - 1);
-            int32_t& slot = rho_map[(size_t)bkt * AZ_BINS + az];
-            // Keep nearest non-occluded surface (Z-buffer / range-buffer)
-            if (slot == 0 || (int32_t)rho < slot) slot = (int32_t)rho;
+            uint16_t az = (uint16_t)(az_bin_4096(wx, wy) >> 1);
+            int64_t sl64 = (int64_t)(((__int128)wz << 16) / rho);
+            int32_t sl = (int32_t)clamp_i64(sl64, -2000000000LL, 2000000000LL);
+            tmp.push_back({az, sl, (int32_t)rho});
+            ++col_off[(size_t)az + 1];
+
+            if (build_z) {
+                int32_t cx = (int32_t)(wx >> 8);
+                int32_t cy = (int32_t)(wy >> 8);
+                ztab[zhash_key(cx, cy)] = {cx, cy, wx, wy, wz, 1u};
+            }
+        }
+        for (int a = 1; a <= AZ_BINS; ++a) col_off[(size_t)a] += col_off[(size_t)a - 1];
+        pts.resize(tmp.size());
+        std::vector<uint32_t> cur(col_off.begin(), col_off.begin() + AZ_BINS);
+        for (const auto& t : tmp) {
+            pts[cur[t.az]++] = {t.sl, t.rho};
+        }
+        // Sort each azimuth column by elevation slope (tiny ~60-element columns)
+        for (int a = 0; a < AZ_BINS; ++a) {
+            uint32_t lo = col_off[(size_t)a], hi = col_off[(size_t)a + 1];
+            if (hi > lo + 1) {
+                std::sort(pts.begin() + lo, pts.begin() + hi,
+                          [](const RayPt& u, const RayPt& v) { return u.sl_q16 < v.sl_q16; });
+            }
         }
     }
 
-    inline int64_t query(int bkt, uint32_t az4096) const {
-        if (rho_map.empty()) return 0;
+    inline int64_t query_col(int az, int32_t sl_q16) const {
+        uint32_t lo = col_off[(size_t)az], hi = col_off[(size_t)az + 1];
+        if (lo == hi) return 0;
+        // Binary search first entry with sl_q16 >= target
+        uint32_t l = lo, r = hi;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (pts[m].sl_q16 < sl_q16) l = m + 1;
+            else r = m;
+        }
+        // Exact bracket interpolation across continuous warped 3D surface!
+        if (l > lo && l < hi) {
+            const RayPt& a = pts[l - 1];
+            const RayPt& b = pts[l];
+            int64_t dsl = (int64_t)b.sl_q16 - (int64_t)a.sl_q16;
+            int64_t drho = (int64_t)b.rho - (int64_t)a.rho;
+            if (dsl > 0 && dsl <= 2400 && std::abs(drho) <= 1800) {
+                return (int64_t)a.rho + (int64_t)(((__int128)drho * (sl_q16 - a.sl_q16)) / dsl);
+            }
+        }
+        int64_t best_d = 513;
+        int64_t best_r = 0;
+        if (l < hi) {
+            int64_t d = std::abs((int64_t)pts[l].sl_q16 - (int64_t)sl_q16);
+            if (d < best_d) { best_d = d; best_r = pts[l].rho; }
+        }
+        if (l > lo) {
+            int64_t d = std::abs((int64_t)pts[l - 1].sl_q16 - (int64_t)sl_q16);
+            if (d < best_d) { best_d = d; best_r = pts[l - 1].rho; }
+        }
+        return best_r;
+    }
+
+    inline int64_t query_ray_rho(int64_t sl_q16, uint32_t az4096) const {
+        if (col_off.empty()) return 0;
+        int32_t sl = (int32_t)clamp_i64(sl_q16, -2000000000LL, 2000000000LL);
         int az = (int)(az4096 >> 1) & (AZ_BINS - 1);
-        int32_t v = rho_map[(size_t)bkt * AZ_BINS + az];
-        if (v > 0) return v;
-        int32_t vl = rho_map[(size_t)bkt * AZ_BINS + ((az - 1) & (AZ_BINS - 1))];
-        int32_t vr = rho_map[(size_t)bkt * AZ_BINS + ((az + 1) & (AZ_BINS - 1))];
-        if (vl > 0 && vr > 0) return ((int64_t)vl + vr) >> 1;
-        if (vl > 0) return vl;
-        if (vr > 0) return vr;
-        if (bkt > 0) {
-            v = rho_map[(size_t)(bkt - 1) * AZ_BINS + az];
-            if (v > 0) return v;
+        int64_t r0 = query_col(az, sl);
+        if (r0 > 0) return r0;
+        int64_t rl = query_col((az - 1) & (AZ_BINS - 1), sl);
+        int64_t rr = query_col((az + 1) & (AZ_BINS - 1), sl);
+        if (rl > 0 && rr > 0) return (rl + rr) >> 1;
+        return rl > 0 ? rl : rr;
+    }
+
+    inline int64_t query(int bkt, uint32_t az4096) const {
+        return query_ray_rho((int64_t)(bkt - 128) << 9, az4096);
+    }
+
+    inline bool query_z(int64_t x, int64_t y, int64_t& z_out) const {
+        if (ztab.empty()) return false;
+        int32_t cx0 = (int32_t)(x >> 8), cy0 = (int32_t)(y >> 8);
+        uint64_t best_d2 = (uint64_t)1 << 62;
+        bool found = false;
+        for (int ox = -1; ox <= 1; ++ox) {
+            for (int oy = -1; oy <= 1; ++oy) {
+                int32_t cx = cx0 + ox, cy = cy0 + oy;
+                const ZVox& e = ztab[zhash_key(cx, cy)];
+                if (!e.tag || e.cx != cx || e.cy != cy) continue;
+                int64_t dx = e.x - x, dy = e.y - y;
+                if (std::abs(dx) > 512 || std::abs(dy) > 512) continue;
+                uint64_t d2 = (uint64_t)((__int128)dx * dx + (__int128)dy * dy);
+                if (d2 < best_d2) { best_d2 = d2; z_out = e.z; found = true; }
+            }
         }
-        if (bkt + 1 < EL_BINS) {
-            v = rho_map[(size_t)(bkt + 1) * AZ_BINS + az];
-            if (v > 0) return v;
-        }
-        return 0;
+        return found;
     }
 };
 
@@ -244,6 +336,7 @@ struct GeomAux {
     const int64_t* gps_time = nullptr;
     const InterFrameGrid* inter_grid = nullptr;
     bool origin_lidar = false;
+    bool fast_mode = false;
     int32_t cell_shift_x = 0;
     int32_t cell_shift_y = 0;
 };
@@ -513,7 +606,7 @@ public:
         auto best = encode_single(X, Y, Z, n, aux, is_orig, use_bp, no_slope, id_rot, has_gcd, x0, y0, z0, gx, gy, gz);
 
         // Candidate 2: if non-origin and principal axis is tilted off-axis > 2 deg, try exact 3-shear rotation
-        if (!is_orig && n >= 256) {
+        if (!is_orig && !aux.fast_mode && n >= 256) {
             IntRot3 rot = estimate_principal_rot(X, Y, Z, n);
             if (rot.active) {
                 std::vector<int64_t> rX(n), rY(n), rZ(n);
@@ -552,13 +645,15 @@ public:
         RangeDec dec(data, len);
         if ((uint8_t)dec.dec_raw(8) != MAGIC) return false;
         uint8_t flags = (uint8_t)dec.dec_raw(8);
-        bool is_orig  = (flags & 1u) != 0;
-        bool use_bp   = (flags & 2u) != 0;
-        bool has_rot  = (flags & 4u) != 0;
-        bool has_gcd  = (flags & 8u) != 0;
-        bool no_slope = (flags & 16u) != 0;
+        bool is_orig   = (flags & 1u) != 0;
+        bool use_bp    = (flags & 2u) != 0;
+        bool has_rot   = (flags & 4u) != 0;
+        bool has_gcd   = (flags & 8u) != 0;
+        bool no_slope  = (flags & 16u) != 0;
+        bool fast_mode = (flags & 32u) != 0;
 
         GeomAux aux = aux_in;
+        aux.fast_mode = fast_mode;
         aux.cell_shift_x = (int32_t)dec.dec_raw(8);
         aux.cell_shift_y = (int32_t)dec.dec_raw(8);
 
@@ -578,7 +673,8 @@ public:
         }
 
         X.assign(n, 0); Y.assign(n, 0); Z.assign(n, 0);
-        process<RangeDec, false>(dec, nullptr, nullptr, nullptr, X, Y, Z, n, aux, is_orig, use_bp, no_slope);
+        if (fast_mode) process<RangeDec, false, true>(dec, nullptr, nullptr, nullptr, X, Y, Z, n, aux, is_orig, use_bp, no_slope);
+        else           process<RangeDec, false, false>(dec, nullptr, nullptr, nullptr, X, Y, Z, n, aux, is_orig, use_bp, no_slope);
 
         if (rot.active) {
             for (size_t i = 0; i < n; ++i) rot.inv(X[i], Y[i], Z[i]);
@@ -604,7 +700,7 @@ private:
 
         RangeEnc enc;
         uint8_t flags = (is_orig ? 1u : 0u) | (use_bp ? 2u : 0u) | (rot.active ? 4u : 0u)
-                      | (has_gcd ? 8u : 0u) | (no_slope ? 16u : 0u);
+                      | (has_gcd ? 8u : 0u) | (no_slope ? 16u : 0u) | (aux.fast_mode ? 32u : 0u);
         enc.enc_raw(MAGIC, 8);
         enc.enc_raw(flags, 8);
         enc.enc_raw((uint64_t)(aux.cell_shift_x & 0xFF), 8);
@@ -620,11 +716,12 @@ private:
             }
         }
         std::vector<int64_t> dummy;
-        process<RangeEnc, true>(enc, X, Y, Z, dummy, dummy, dummy, n, aux, is_orig, use_bp, no_slope);
+        if (aux.fast_mode) process<RangeEnc, true, true>(enc, X, Y, Z, dummy, dummy, dummy, n, aux, is_orig, use_bp, no_slope);
+        else               process<RangeEnc, true, false>(enc, X, Y, Z, dummy, dummy, dummy, n, aux, is_orig, use_bp, no_slope);
         return enc.finish();
     }
 
-    template <typename Coder, bool IS_ENC>
+    template <typename Coder, bool IS_ENC, bool FAST = false>
     static void process(Coder& rc,
                         const int64_t* Xin, const int64_t* Yin, const int64_t* Zin,
                         std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout,
@@ -634,9 +731,14 @@ private:
         // Size-adaptive context width & k-tree (known to both sides via n, zero side info!)
         const bool tiny = (n < 3000);
         const int cw = tiny ? 4 : 16;
-        FactoredResidualCoder codX(cw, cw, 16, cw, tiny);
-        FactoredResidualCoder codY(cw, cw, 16, cw, tiny);
-        FactoredResidualCoder codZ(cw, cw, 16, cw, tiny);
+        using ResCod = typename std::conditional<FAST, FastResidualCoder, FactoredResidualCoder>::type;
+        auto make_cod = [&]() {
+            if constexpr (FAST) return FastResidualCoder(cw, cw, 16, cw);
+            else                return FactoredResidualCoder(cw, cw, 16, cw, tiny);
+        };
+        ResCod codX = make_cod();
+        ResCod codY = make_cod();
+        ResCod codZ = make_cod();
 
         // Compact back-pointer coder (prev_bp context -> 1-bit is_zero + 4-bit tree for [1..15])
         std::array<BitEst, 16> bp_nz{};
@@ -656,7 +758,6 @@ private:
         uint64_t prim_cnt = 0;
 
         int64_t ema_x[7] = {1050, 1020, 950, 1020, 1050, 1050, 1050};
-        int64_t ema_x_jump[7] = {1050, 1050, 1050, 1050, 1050, 1050, 950}; // regime-switched inter-frame edge jump!
         int64_t ema_y[7] = {1050, 1020, 950, 1050, 1050, 1050, 1050};
         int64_t ema_z[3][7];
         for (int r = 0; r < 3; ++r) {
@@ -731,9 +832,9 @@ private:
             }
 
             if (i == 0) {
-                int64_t ex = codX.code_residual<Coder, IS_ENC>(rc, x, 0, 0, 0, 0);
-                int64_t ey = codY.code_residual<Coder, IS_ENC>(rc, y, 0, 0, 0, 0);
-                int64_t ez = codZ.code_residual<Coder, IS_ENC>(rc, z, 0, 0, 0, 0);
+                int64_t ex = codX.template code_residual<Coder, IS_ENC>(rc, x, 0, 0, 0, 0);
+                int64_t ey = codY.template code_residual<Coder, IS_ENC>(rc, y, 0, 0, 0, 0);
+                int64_t ez = codZ.template code_residual<Coder, IS_ENC>(rc, z, 0, 0, 0, 0);
                 if constexpr (!IS_ENC) { x = ex; y = ey; z = ez; }
                 set_pt(0, x, y, z);
                 px = x; py = y; pz = z;
@@ -767,7 +868,7 @@ private:
                 int c1_z = (sz_h & 15);
                 int c2_z = 8 + (rtype & 3) * 2 + z_has_dtm;
                 int c3_z = std::min(15, ilog2_abs(cont_dz_ema));
-                int64_t ez = codZ.code_residual<Coder, IS_ENC>(rc, z - pred_z, c0_z, c1_z, c2_z, c3_z);
+                int64_t ez = codZ.template code_residual<Coder, IS_ENC>(rc, z - pred_z, c0_z, c1_z, c2_z, c3_z);
                 if constexpr (!IS_ENC) z = pred_z + ez;
 
                 int64_t dz_ray = z - z_prev_pt;
@@ -782,7 +883,7 @@ private:
                 int c1_x = (sx_h & 15);
                 int c2_x = 12 + (rtype & 3);
                 int c3_x = std::min(15, lx);
-                int64_t ex = codX.code_residual<Coder, IS_ENC>(rc, x - pred_x, c0_x, c1_x, c2_x, c3_x);
+                int64_t ex = codX.template code_residual<Coder, IS_ENC>(rc, x - pred_x, c0_x, c1_x, c2_x, c3_x);
                 if constexpr (!IS_ENC) x = pred_x + ex;
 
                 int ex_b = ilog2_abs(ex);
@@ -790,7 +891,7 @@ private:
                 int c1_y = (sy_h & 15);
                 int c2_y = 12 + (rtype & 3);
                 int c3_y = std::min(15, dz_b);
-                int64_t ey = codY.code_residual<Coder, IS_ENC>(rc, y - pred_y, c0_y, c1_y, c2_y, c3_y);
+                int64_t ey = codY.template code_residual<Coder, IS_ENC>(rc, y - pred_y, c0_y, c1_y, c2_y, c3_y);
                 if constexpr (!IS_ENC) y = pred_y + ey;
 
                 set_pt(i, x, y, z);
@@ -820,10 +921,13 @@ private:
                 int64_t ry = (int64_t)(((__int128)px * sin_dp + (__int128)py * cos_dp) >> 20);
                 int64_t d_rho = (prim_cnt >= 3) ? med3_i64(drho_h[0], drho_h[1], drho_h[2]) : 0;
 
-                // Query previous-ring & inter-frame motion-compensated range at predicted azimuth!
+                // Query previous-ring & inter-frame 3D elevation-interpolated ray-surface at predicted azimuth!
                 uint32_t pred_az = az_bin_4096(rx, ry);
                 const PrevRingPt& pr_pt = prev_ring[pred_az];
-                int64_t irho = aux.inter_grid ? aux.inter_grid->query(cur_ring_bucket, pred_az) : 0;
+                const RingCone& rc_pred = ring_cones[(size_t)cur_ring_bucket];
+                int64_t cur_sl_q16 = (rc_pred.cnt >= 2) ? rc_pred.slope_q16
+                                   : ((prev_rho > 100) ? (int64_t)(((__int128)pz << 16) / prev_rho) : 0);
+                int64_t irho = aux.inter_grid ? aux.inter_grid->query_ray_rho(cur_sl_q16, pred_az) : 0;
                 int64_t sx_rot = rx, sy_rot = ry;
                 int64_t sx_pring = rx, sy_pring = ry;
                 int64_t sx_inter = rx, sy_inter = ry;
@@ -857,13 +961,12 @@ private:
                     pred0_c[3] = sy_rot; pred0_c[4] = sy_pring; pred0_c[5] = ry; pred0_c[6] = sy_inter;
                 }
                 bool has_inter = (irho > 100 && prev_rho > 100);
-                bool inter_edge = has_inter && (std::abs(irho - prev_rho) > 500);
-                int64_t* ex_tab = inter_edge ? ema_x_jump : ema_x;
+                // Clean unified EMA (zero fragmentation!) — inter expert competes on merit; jump-edge triggers inter directly!
                 int best0 = 0;
                 int nexp0 = has_inter ? 7 : 6;
                 for (int e = 1; e < nexp0; ++e) {
                     if (e == 4 && !pr_pt.valid) continue;
-                    if (ex_tab[e] < ex_tab[best0]) best0 = e;
+                    if (ema_x[e] < ema_x[best0]) best0 = e;
                 }
                 int64_t p0 = pred0_c[best0];
 
@@ -871,15 +974,14 @@ private:
                 int c0_0 = std::min(15, lx);
                 int c1_0 = (sx_h & 15);
                 int c2_0 = (lead_x ? 0 : 8) | best0;
-                int c3_0 = has_inter ? std::min(15, ilog2_abs(pred0_c[3] - pred0_c[6]))
-                                     : std::min(15, ilog2_abs(pred0_c[0] - pred0_c[3]));
-                int64_t e0 = codX.code_residual<Coder, IS_ENC>(rc, v0_in - p0, c0_0, c1_0, c2_0, c3_0);
+                int c3_0 = std::min(15, ilog2_abs(pred0_c[0] - pred0_c[3]));
+                int64_t e0 = codX.template code_residual<Coder, IS_ENC>(rc, v0_in - p0, c0_0, c1_0, c2_0, c3_0);
                 int64_t v0 = IS_ENC ? v0_in : (p0 + e0);
                 if (lead_x) x = v0; else y = v0;
 
                 for (int e = 0; e < nexp0; ++e) {
                     if (e == 4 && !pr_pt.valid) continue;
-                    ex_tab[e] = (ex_tab[e] * ema_m + bit_cost_q8(v0 - pred0_c[e])) >> ema_sh;
+                    ema_x[e] = (ema_x[e] * ema_m + bit_cost_q8(v0 - pred0_c[e])) >> ema_sh;
                 }
 
                 // Second horizontal axis v1: Ray-collinear prediction GIVEN decoded v0!
@@ -910,7 +1012,7 @@ private:
                 int c1_1 = (sy_h & 15);
                 int c2_1 = (e0_b > 8 ? 8 : 0) | best1;
                 int c3_1 = std::min(15, ilog2_abs(pred1_ray - pred1_c[0]));
-                int64_t e1 = codY.code_residual<Coder, IS_ENC>(rc, v1_in - p1, c0_1, c1_1, c2_1, c3_1);
+                int64_t e1 = codY.template code_residual<Coder, IS_ENC>(rc, v1_in - p1, c0_1, c1_1, c2_1, c3_1);
                 int64_t v1 = IS_ENC ? v1_in : (p1 + e1);
                 if (lead_x) y = v1; else x = v1;
 
@@ -926,18 +1028,21 @@ private:
                     : pz;
                 auto qz = dsm_fine.query(x, y);
                 int64_t pred_z_hash = (qz.count > 0) ? (qz.has_plane ? qz.plane_z : qz.idw_z) : pz;
+                int64_t pred_z_inter = pz;
+                bool has_z_inter = aux.inter_grid && aux.inter_grid->query_z(x, y, pred_z_inter);
 
                 int zreg = (e0_b > 8) ? 2 : (qz.count > 0 ? 1 : 0);
-                int64_t pz_c[4] = {pz + mz, pz, pred_z_cone, pred_z_hash};
+                int64_t pz_c[5] = {pz + mz, pz, pred_z_cone, pred_z_hash, pred_z_inter};
                 int best_z = 2;
+                int nexp_z = has_z_inter ? 5 : 4;
                 if (e0_b <= 8) {
                     best_z = 0;
-                    for (int e = 1; e < 4; ++e) {
+                    for (int e = 1; e < nexp_z; ++e) {
                         if (e == 3 && qz.count == 0) continue;
                         if (ema_z[zreg][e] < ema_z[zreg][best_z]) best_z = e;
                     }
                 } else if (rc_cur.cnt < 2) {
-                    best_z = (qz.count > 0) ? 3 : 1;
+                    best_z = has_z_inter ? 4 : (qz.count > 0 ? 3 : 1);
                 }
                 int64_t pred_z = pz_c[best_z];
                 int e1_b = ilog2_abs(e1);
@@ -945,12 +1050,12 @@ private:
                 int c1_z = (sz_h & 15);
                 int c2_z = (e0_b > 8 ? 8 : 0) | best_z;
                 int c3_z = std::min(15, lz);
-                int64_t ez = codZ.code_residual<Coder, IS_ENC>(rc, z - pred_z, c0_z, c1_z, c2_z, c3_z);
+                int64_t ez = codZ.template code_residual<Coder, IS_ENC>(rc, z - pred_z, c0_z, c1_z, c2_z, c3_z);
                 if constexpr (!IS_ENC) z = pred_z + ez;
 
                 set_pt(i, x, y, z);
 
-                for (int e = 0; e < 4; ++e) {
+                for (int e = 0; e < nexp_z; ++e) {
                     if (e == 3 && qz.count == 0) continue;
                     ema_z[zreg][e] = (ema_z[zreg][e] * ema_m + bit_cost_q8(z - pz_c[e])) >> ema_sh;
                 }
@@ -1072,7 +1177,7 @@ private:
             int c1_x = (sx_h & 15);
             int c2_x = (rtype & 3) * 4 + (gps_cat & 3);
             int c3_x = std::min(15, ly);
-            int64_t ex = codX.code_residual<Coder, IS_ENC>(rc, x - pred_x, c0_x, c1_x, c2_x, c3_x);
+            int64_t ex = codX.template code_residual<Coder, IS_ENC>(rc, x - pred_x, c0_x, c1_x, c2_x, c3_x);
             if constexpr (!IS_ENC) x = pred_x + ex;
 
             if (bp == 0 && !no_slope) {
@@ -1109,7 +1214,7 @@ private:
             int c1_y = (sy_h & 15);
             int c2_y = (rtype & 3) * 4 + (gps_cat & 3);
             int c3_y = std::min(15, ly);
-            int64_t ey = codY.code_residual<Coder, IS_ENC>(rc, y - pred_y, c0_y, c1_y, c2_y, c3_y);
+            int64_t ey = codY.template code_residual<Coder, IS_ENC>(rc, y - pred_y, c0_y, c1_y, c2_y, c3_y);
             if constexpr (!IS_ENC) y = pred_y + ey;
 
             if (bp == 0 && !no_slope) {
@@ -1169,7 +1274,7 @@ private:
             int c1_z = (sz_h & 15);
             int c2_z = (rtype & 3) * 4 + (gps_cat & 3);
             int c3_z = std::min(15, lz);
-            int64_t ez = codZ.code_residual<Coder, IS_ENC>(rc, z - pred_z, c0_z, c1_z, c2_z, c3_z);
+            int64_t ez = codZ.template code_residual<Coder, IS_ENC>(rc, z - pred_z, c0_z, c1_z, c2_z, c3_z);
             if constexpr (!IS_ENC) z = pred_z + ez;
 
             set_pt(i, x, y, z);

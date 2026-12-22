@@ -91,6 +91,46 @@ private:
     SseTable sse_;
 };
 
+// Lightweight fast discrete symbol coder (--profile fast): zero LogisticMixer / zero SSE (~8x faster!)
+class FastSymbolCoder {
+public:
+    FastSymbolCoder(int alph, int n0, int n1, int n2, int n3)
+        : alph_(std::max(2, alph)),
+          nbits_(calc_bits(std::max(2, alph))),
+          nodes_(1 << nbits_),
+          n0_(std::max(1, n0)), n2_(std::max(1, n2)), n3_(std::max(1, n3)),
+          m0_((size_t)n0_ * nodes_), m2_((size_t)n2_ * nodes_), m3_((size_t)n3_ * nodes_) {
+        (void)n1;
+    }
+
+    template <typename Coder, bool IS_ENC>
+    inline int code(Coder& rc, int sym, int c0, int /*c1*/, int c2, int c3) {
+        c0 = (c0 < 0 ? 0 : c0) % n0_;
+        c2 = (c2 < 0 ? 0 : c2) % n2_;
+        c3 = (c3 < 0 ? 0 : c3) % n3_;
+        int node = 1, val = 0;
+        for (int b = nbits_ - 1; b >= 0; --b) {
+            if ((val | (1 << b)) >= alph_) { node <<= 1; continue; }
+            BitEst& e0 = m0_[(size_t)c0 * nodes_ + node];
+            BitEst& e2 = m2_[(size_t)c2 * nodes_ + node];
+            BitEst& e3 = m3_[(size_t)c3 * nodes_ + node];
+            uint32_t p = (e0.prob12() * 2 + e2.prob12() + e3.prob12()) >> 2;
+            int bit = IS_ENC ? ((sym >> b) & 1) : 0;
+            if constexpr (IS_ENC) rc.enc_bit(p, bit);
+            else bit = rc.dec_bit(p);
+            e0.update(bit, 6); e2.update(bit, 6); e3.update(bit, 6);
+            val |= (bit << b);
+            node = (node << 1) | bit;
+        }
+        return val;
+    }
+
+private:
+    static int calc_bits(int a) { int b = 1; while ((1 << b) < a) ++b; return b; }
+    int alph_, nbits_, nodes_, n0_, n2_, n3_;
+    std::vector<BitEst> m0_, m2_, m3_;
+};
+
 // ============================================================================
 // 2. Zero-Division Fast O(1) Streaming 2D/3D Attribute Spatial Hash (~4 MB RAM)
 // ============================================================================
@@ -317,7 +357,7 @@ inline bool collect_small_alphabet(const int64_t* v, size_t n, std::vector<int64
     return !alph.empty();
 }
 
-template <typename Coder, bool IS_ENC>
+template <typename Coder, bool IS_ENC, bool FAST = false>
 inline void code_discrete_col(Coder& rc, const int64_t* in, std::vector<int64_t>& out, size_t n,
                               const std::vector<int64_t>& alph, const DiscreteAux& aux) {
     const int A = (int)alph.size();
@@ -357,7 +397,8 @@ inline void code_discrete_col(Coder& rc, const int64_t* in, std::vector<int64_t>
     int c1_sz = tiny ? 4 : 32;
     int c2_sz = use_sp ? (tiny ? std::min(4, std::max(2, A)) : ((A <= 64) ? std::max(2, A) : 32)) : (tiny ? 4 : 32);
     int c3_sz = tiny ? 4 : 32;
-    SymbolMixerCoder cod(A, c0_sz, c1_sz, c2_sz, c3_sz);
+    using SymCod = typename std::conditional<FAST, FastSymbolCoder, SymbolMixerCoder>::type;
+    SymCod cod(A, c0_sz, c1_sz, c2_sz, c3_sz);
 
     int prev1 = 0, prev2 = 0, run_bkt = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -412,7 +453,7 @@ inline void code_discrete_col(Coder& rc, const int64_t* in, std::vector<int64_t>
         }
 
         int id = IS_ENC ? val2id[in[i]] : 0;
-        id = cod.code<Coder, IS_ENC>(rc, id, c0, c1, c2, c3);
+        id = cod.template code<Coder, IS_ENC>(rc, id, c0, c1, c2, c3);
         if constexpr (!IS_ENC) out[i] = alph[(size_t)id];
 
         if (use_sp) sh_fine->insert(aux.X[i], aux.Y[i], aux.Z[i], id);
@@ -424,14 +465,14 @@ inline void code_discrete_col(Coder& rc, const int64_t* in, std::vector<int64_t>
 }
 
 // ============================================================================
-// 4. Auto-Gated 64-Slot MTF Difference-Cached + Rational-Clock Phase-Locked GPS Time Coder
-//    Uses 64-slot MTF diff cache ONLY when hit rate >= 15% (vegetation, autzen_trim, workshop, AHN3),
-//    and pure zero-overhead PLL when continuous (plane, smooth clocks)!
+// 4. Auto-Gated 2-Level 256-Slot MTF Difference-Cached + Rational-Clock PLL GPS Time Coder
+//    Uses 2-level MTF diff cache (top-16 fast + 16..255 secondary) ONLY when hit rate >= 30%
+//    (eliminates plane false trigger while crushing vegetation, autzen_trim, workshop, AHN3!)
 // ============================================================================
 inline bool probe_gps_mtf(const int64_t* in, size_t n) {
     if (n < 64) return false;
     size_t lim = std::min<size_t>(n, 4096);
-    static constexpr int K = 64;
+    static constexpr int K = 256;
     int64_t mtf[K]{};
     int len = 0, hits = 0, nz = 0;
     for (size_t i = 1; i < lim; ++i) {
@@ -450,10 +491,10 @@ inline bool probe_gps_mtf(const int64_t* in, size_t n) {
             mtf[0] = dt;
         }
     }
-    return nz > 32 && (hits * 100 >= nz * 15);
+    return nz > 32 && (hits * 100 >= nz * 30);
 }
 
-template <typename Coder, bool IS_ENC>
+template <typename Coder, bool IS_ENC, bool FAST = false>
 inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& out, size_t n,
                           const uint8_t* ret_num, const uint8_t* num_ret, bool use_mtf) {
     if constexpr (!IS_ENC) out.resize(n);
@@ -461,15 +502,23 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
 
     const bool tiny = (n < 3000);
     const int cw = tiny ? 4 : 16;
-    FactoredResidualCoder cod(cw, cw, 8, cw, tiny);
+    using ResCod = typename std::conditional<FAST, FastResidualCoder, FactoredResidualCoder>::type;
+    using SymCod = typename std::conditional<FAST, FastSymbolCoder, SymbolMixerCoder>::type;
+    auto make_res = [&]() {
+        if constexpr (FAST) return FastResidualCoder(cw, cw, 8, cw);
+        else                return FactoredResidualCoder(cw, cw, 8, cw, tiny);
+    };
+    ResCod cod = make_res();
 
-    // 64-slot MTF cache of recent consecutive non-zero diffs dt = v[i] - v[i-1]
-    static constexpr int MTF_K = 64;
+    // 2-level 256-slot MTF cache: slots [0..15] fast + slots [16..255] secondary (crushes vegetation!)
+    static constexpr int MTF_K = 256;
     int64_t mtf[MTF_K]{};
     int mtf_len = 0;
     std::array<BitEst, 32> zero_est{};
     std::array<BitEst, 32> hit_est{};
-    SymbolMixerCoder idx_cod(MTF_K, 16, 8, 4, 4);
+    std::array<BitEst, 32> top16_est{};
+    SymCod idx_lo(16, 16, 8, 4, 4);
+    SymCod idx_hi(MTF_K - 16, 16, 8, 4, 4);
     int prev_slot = 0, prev_hit_h = 0;
 
     int64_t prev = 0, last_pulse_t = 0;
@@ -482,7 +531,7 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
     for (size_t i = 0; i < n; ++i) {
         int64_t v = IS_ENC ? in[i] : 0;
         if (i == 0) {
-            int64_t e = cod.code_residual<Coder, IS_ENC>(rc, v, 0, 0, 0, 0);
+            int64_t e = cod.template code_residual<Coder, IS_ENC>(rc, v, 0, 0, 0, 0);
             if constexpr (!IS_ENC) { v = e; out[0] = v; }
             prev = last_pulse_t = v;
             continue;
@@ -538,7 +587,21 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
 
             int64_t err = 0;
             if (is_hit) {
-                int slot = idx_cod.code<Coder, IS_ENC>(rc, hit_idx, prev_slot & 15, prev_hit_h & 7, rtype & 3, is_cont ? 1 : 0);
+                int slot = 0;
+                if (mtf_len <= 16) {
+                    slot = idx_lo.template code<Coder, IS_ENC>(rc, hit_idx, prev_slot & 15, prev_hit_h & 7, rtype & 3, is_cont ? 1 : 0);
+                } else {
+                    int in_lo = (hit_idx < 16) ? 1 : 0;
+                    int tctx = (prev_slot < 16 ? 16 : 0) | (prev_hit_h & 15);
+                    if constexpr (IS_ENC) rc.enc_bit(top16_est[(size_t)tctx].prob12(), in_lo);
+                    else in_lo = rc.dec_bit(top16_est[(size_t)tctx].prob12());
+                    top16_est[(size_t)tctx].update(in_lo, 7);
+                    if (in_lo) {
+                        slot = idx_lo.template code<Coder, IS_ENC>(rc, hit_idx, prev_slot & 15, prev_hit_h & 7, rtype & 3, is_cont ? 1 : 0);
+                    } else {
+                        slot = 16 + idx_hi.template code<Coder, IS_ENC>(rc, hit_idx - 16, prev_slot & 15, prev_hit_h & 7, rtype & 3, is_cont ? 1 : 0);
+                    }
+                }
                 if (slot >= mtf_len) slot = mtf_len - 1;
                 dt_raw = mtf[slot];
                 if constexpr (!IS_ENC) {
@@ -560,7 +623,7 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
                 int c1 = (sgn_h & 15);
                 int c2 = (is_cont ? 4 : 0) | (rtype & 3);
                 int c3 = std::min(15, prev_pk);
-                err = cod.code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)v - (uint64_t)pred), c0, c1, c2, c3);
+                err = cod.template code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)v - (uint64_t)pred), c0, c1, c2, c3);
                 if constexpr (!IS_ENC) {
                     v = (int64_t)((uint64_t)pred + (uint64_t)err);
                     out[i] = v;
@@ -614,7 +677,7 @@ inline void code_gps_time(Coder& rc, const int64_t* in, std::vector<int64_t>& ou
         int c1 = (sgn_h & 15);
         int c2 = (is_cont ? 4 : 0) | (rtype & 3);
         int c3 = std::min(15, prev_pk);
-        int64_t err = cod.code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)v - (uint64_t)pred), c0, c1, c2, c3);
+        int64_t err = cod.template code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)v - (uint64_t)pred), c0, c1, c2, c3);
         if constexpr (!IS_ENC) { v = (int64_t)((uint64_t)pred + (uint64_t)err); out[i] = v; }
 
         if (!is_cont) {
@@ -664,7 +727,7 @@ struct SpatialAttrAux {
     bool use_spatial = true;
 };
 
-template <typename Coder, bool IS_ENC>
+template <typename Coder, bool IS_ENC, bool FAST = false>
 inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>& out, size_t n,
                               const SpatialAttrAux& aux) {
     if constexpr (!IS_ENC) out.resize(n);
@@ -672,7 +735,12 @@ inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>
 
     const bool tiny = (n < 3000);
     const int cw = tiny ? 4 : 16;
-    FactoredResidualCoder cod(cw, cw, 16, cw, tiny);
+    using ResCod = typename std::conditional<FAST, FastResidualCoder, FactoredResidualCoder>::type;
+    auto make_res = [&]() {
+        if constexpr (FAST) return FastResidualCoder(cw, cw, 16, cw);
+        else                return FactoredResidualCoder(cw, cw, 16, cw, tiny);
+    };
+    ResCod cod = make_res();
 
     const bool has_xyz = aux.use_spatial && aux.X && aux.Y && aux.Z;
     const bool has_ref = (aux.ref_col != nullptr);
@@ -717,7 +785,7 @@ inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>
         int cid = has_cls ? (aux.class_id[i] & 15) : 0;
 
         if (i == 0) {
-            int64_t e = cod.code_residual<Coder, IS_ENC>(rc, t_val, 0, 0, 0, 0);
+            int64_t e = cod.template code_residual<Coder, IS_ENC>(rc, t_val, 0, 0, 0, 0);
             if constexpr (!IS_ENC) { t_val = e; out[0] = (int64_t)((uint64_t)t_val + (uint64_t)ref_v); }
             prev_t = prev_first_t = t_val;
             t_mean_q8 = t_val << 8;
@@ -776,7 +844,7 @@ inline void code_spatial_attr(Coder& rc, const int64_t* in, std::vector<int64_t>
         int c2 = has_cls ? ((cid & 7) * 2 + (rtype > 0 ? 1 : 0))
                          : ((rtype & 3) * 4 + (reg ? 2 : 0) + (best >= 3 ? 1 : 0));
         int c3 = has_ref ? std::min(15, ilog2_abs(ref_v - aux.ref_col[i - 1])) : std::min(15, prev_k2);
-        int64_t err = cod.code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)t_val - (uint64_t)pred), c0, c1, c2, c3);
+        int64_t err = cod.template code_residual<Coder, IS_ENC>(rc, (int64_t)((uint64_t)t_val - (uint64_t)pred), c0, c1, c2, c3);
         if constexpr (!IS_ENC) { t_val = (int64_t)((uint64_t)pred + (uint64_t)err); out[i] = (int64_t)((uint64_t)t_val + (uint64_t)ref_v); }
 
         for (int e = 0; e < 6; ++e) {
@@ -833,7 +901,7 @@ inline void ycocg_r_inv(int64_t y, int64_t co, int64_t cg, int64_t& r, int64_t& 
     r = b + co;
 }
 
-template <typename Coder, bool IS_ENC>
+template <typename Coder, bool IS_ENC, bool FAST = false>
 inline void code_rgb_ycocg_joint(Coder& rc,
                                  const int64_t* Rin, const int64_t* Gin, const int64_t* Bin,
                                  std::vector<int64_t>& Rout, std::vector<int64_t>& Gout, std::vector<int64_t>& Bout,
@@ -847,11 +915,12 @@ inline void code_rgb_ycocg_joint(Coder& rc,
 
     const bool tiny = (n < 3000);
     const int cw = tiny ? 4 : 16;
-    FactoredResidualCoder cod[3] = {
-        FactoredResidualCoder(cw, cw, 16, cw, tiny),
-        FactoredResidualCoder(cw, cw, 16, cw, tiny),
-        FactoredResidualCoder(cw, cw, 16, cw, tiny)
+    using ResCod = typename std::conditional<FAST, FastResidualCoder, FactoredResidualCoder>::type;
+    auto make_res = [&]() {
+        if constexpr (FAST) return FastResidualCoder(cw, cw, 16, cw);
+        else                return FactoredResidualCoder(cw, cw, 16, cw, tiny);
     };
+    ResCod cod[3] = { make_res(), make_res(), make_res() };
 
     const bool has_xyz = use_spatial && X && Y && Z;
     std::unique_ptr<RgbSpatialHash> sh_fine, sh_coarse;
@@ -878,7 +947,7 @@ inline void code_rgb_ycocg_joint(Coder& rc,
 
         if (i == 0) {
             for (int ch = 0; ch < 3; ++ch) {
-                int64_t e = cod[ch].code_residual<Coder, IS_ENC>(rc, v[ch], 0, 0, 0, 0);
+                int64_t e = cod[ch].template code_residual<Coder, IS_ENC>(rc, v[ch], 0, 0, 0, 0);
                 if constexpr (!IS_ENC) v[ch] = e;
                 prev[ch] = v[ch];
                 mean_q8[ch] = v[ch] << 8;
@@ -927,7 +996,7 @@ inline void code_rgb_ycocg_joint(Coder& rc,
             int c2 = (rtype & 3) * 4 + (reg ? 2 : 0) + (best >= 3 ? 1 : 0);
             // Cross-channel color-edge context: Co and Cg condition on current Y residual magnitude |e_Y|!
             int c3 = (ch == 0) ? std::min(15, prev_k[1]) : std::min(15, eY_b);
-            int64_t err = cod[ch].code_residual<Coder, IS_ENC>(rc, v[ch] - pred, c0, c1, c2, c3);
+            int64_t err = cod[ch].template code_residual<Coder, IS_ENC>(rc, v[ch] - pred, c0, c1, c2, c3);
             if constexpr (!IS_ENC) v[ch] = pred + err;
 
             for (int e = 0; e < 5; ++e) {

@@ -1,10 +1,36 @@
 # PCC-study — 3D 点群の可逆圧縮の研究と符号器の実装
 
 実運用データ（航空 LiDAR・車載 LiDAR・地上型スキャナ・三角測量スキャナ）を対象に、
-「どこにビットが使われているか」を実測し、そこから設計した可逆の点群符号器（PCC2）と、
+「どこにビットが使われているか」を実測し、そこから設計した可逆の点群符号器（**PCC2** および次世代 **PCC3 v3**）と、
 その成果をまとめた論文 3 本を置いている。
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
+
+---
+
+## 次世代符号器 PCC3 v3（最新到達点）
+
+PCC2 v5 の理論的ボトルネック（`zigzag` 結合・単一文脈・総当たり候補選択・KD 木依存）を刷新し、**純整数固定小数点ロジスティック文脈混合＋光線結合条件付き座標復号（RCCD-MoE）＋物理因果 DAG コンテナ＋決定性マルチコア並列** を実装した完全可逆・決定論的符号器。詳細と全実験記録は [docs/pcc3_theory_and_results.md](docs/pcc3_theory_and_results.md) を参照。
+
+- **4,929 万点フル `AHN4` タイル（439.7 MB LAZ）**:
+  - `PCC3 v3 max-8t`（完全可逆）: **`286.7 MB` (`46.54 bpp`, LAZ 比 −34.80% / −153.0 MB 削減)**、enc 77.3s / dec 62.6s
+  - `PCC3 v3 fast-8t`（完全可逆）: **`303.4 MB` (`49.24 bpp`, LAZ 比 −31.01%)**、enc **21.9s (225 万点/秒)** / dec **23.3s (211 万点/秒)**
+  - `PCC3 v3 --eps 0.032`（32mm 誤差上限保証＋属性完全可逆）: **`219.2 MB` (`35.57 bpp`, LAZ 比 −50.16%)**
+- **200 万点 × 6 ALS タイル完全可逆（全列・VLR/EVLR・ExtraBytes 込み）**:
+  - `max-1t`: **6/6 で PCC2 v5 を −3.44%〜−9.38% 上回り、LASzip を −8.5%〜−34.8% 上回る**（符号化 3〜4 倍高速・メモリ 20〜41% 削減）
+  - `fast-8t` (`--chunk 250000 --threads 8`): 200 万点フルファイルを **0.37〜1.01 秒で符号化・0.47〜0.94 秒で復号（復号最大 13.4 倍高速化）** しつつ、5/6 タイルでなお PCC2 v5 より小さい
+- **車載 LiDAR (KITTI 108 フレーム, 1,318 万点)**: 順序保存のまま **`14.470 bpp`**（PCC2 比 −14.0%、順序破棄 G-PCC 比 −9.7%、`.bin` バイト完全一致）
+- **地上型 LiDAR (Würzburg RIEGL VZ-400 TLS `lecturehall`, 200 万点)**: **`43.159 bpp`**（PCC2 v5 比 **−7.07%**、省メモリ）
+- **厳格な再現性・自動検証 (`python/verify_pcc3_suite.py`)**: `-march=x86-64` vs `-march=native`（ISA 独立性）および `--threads 1 == 4 == 8`（スレッド独立性）の SHA-256 完全一致・復号時 `libm` ゼロを全項目 PASS。
+
+```bash
+# PCC3 v3 クイックスタート（build 済み前提）
+./cpp/build/pcc3 pack   input.laz output.pcc3 --profile max  --chunk 500000 --threads 8 --verify
+./cpp/build/pcc3 pack   input.laz output.pcc3 --profile fast --chunk 500000 --threads 8 --verify
+./cpp/build/pcc3 pack   input.laz output.pcc3 --profile max  --chunk 500000 --threads 8 --eps 0.008 --verify
+./cpp/build/pcc3 unpack output.pcc3 restored.laz --threads 8
+python3 python/verify_pcc3_suite.py
+```
 
 ---
 
@@ -23,7 +49,7 @@
 
 ---
 
-## 主な結果（2026-09-24、各ファイルの中央 200 万点）
+## 主な結果（PCC2、2026-09-24、各ファイルの中央 200 万点）
 
 las 15 件の全列を、同じ列を詰め直した LASzip と比べた（`python/bench_all.py`）。
 **点の次元・VLR・EVLR・ヘッダの欄まで全部保存したうえでの値**である。
@@ -45,7 +71,7 @@ las 15 件の全列を、同じ列を詰め直した LASzip と比べた（`pyth
 
 ---
 
-## 仕組みの要約
+## 仕組みの要約（PCC2）
 
 - **列ごとに、符号器の候補を実際に符号化して、いちばん短いものを採る。**恒等候補を必ず含むので、
   どの列も生のまま（64 bit）より長くならない
@@ -62,11 +88,8 @@ las 15 件の全列を、同じ列を詰め直した LASzip と比べた（`pyth
 
 - **pack の自己検証**: 選んだ流れを符号化し直してバイト一致（決定性）→ 復号して全列一致 →
   LAS なら `unpack --las` と同じ道で書き戻して元のファイルと欄ごとに照合。どれかに落ちたら器を残さない
-- **検証一式** `python/verify_suite.py`（10 項目）: 直した不具合の回帰 63 件・15 件の往復と照合・
-  スレッド数を変えた md5 一致・次元の被覆・`unpack --las` の生バイト比較・PLY・KITTI 108 frame・
-  幾何の候補 58 本の強制・非可逆（極座標とデカルト格子）・命令セットの違う二値との一致
-- **復号は libm の三角関数を呼ばない**（版 4 以降。非可逆の極座標は四則演算と floor だけの sin/cos、
-  十進の格子は正確な 10^d の表）。二値の既定の命令セットは `x86-64`（SSE2 だけ）
+- **検証一式** `python/verify_suite.py`（PCC2、10 項目）および `python/verify_pcc3_suite.py`（PCC3 v3: ISA 独立性・スレッド独立性・LAS/VLR/EVLR・KITTI `.bin`・`--eps`）
+- **復号は libm の三角関数を呼ばない**（PCC2 版 4 以降および PCC3 全版）。二値の既定の命令セットは `x86-64`（SSE2 だけ）
 
 ---
 
@@ -84,14 +107,14 @@ bash scripts/setup.sh      # 冪等。ビルド依存・Python 環境・G-PCC �
 cd cpp && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 export LD_LIBRARY_PATH=$HOME/tools/laszip-install/lib:$LD_LIBRARY_PATH
 # 検証一式の isa 項目用に、この機械の命令セットで建てた二値も作る（出力は既定の二値と同じ）
-cmake -S . -B build_native -G Ninja -DCMAKE_BUILD_TYPE=Release -DPCC_MARCH=native && ninja -C build_native pccnorm
+cmake -S . -B build_native -G Ninja -DCMAKE_BUILD_TYPE=Release -DPCC_MARCH=native && ninja -C build_native pccnorm pcc3
 ```
 
 命令セットは `-DPCC_MARCH=<値>` で選ぶ（既定 `x86-64`）。既存のビルド用ディレクトリは値を
 CMakeCache に覚えるので、既定を変えるときは `-DPCC_MARCH=x86-64` を渡して cmake を回し直す。
 
 > 共有フォルダなど、ファイルの更新時刻が伝わりにくい場所では ninja がヘッダの変更を検知しないことがある。
-> そのときは `touch cpp/include/pcc/*.hpp cpp/src/*.cpp` してからビルドする。
+> そのときは `touch cpp/include/pcc/*.hpp cpp/include/pcc3/*.hpp cpp/src/*.cpp` してからビルドする。
 
 ---
 
@@ -139,7 +162,8 @@ CMakeCache に覚えるので、既定を変えるときは `-DPCC_MARCH=x86-64`
 旧形式（PCC1）のレンジコーダは C++ と Python でバイト列まで一致する。
 
 ```bash
-$PCCPY python/verify_suite.py [札]          # 検証一式（10 項目。測定と同時に回さない）
+$PCCPY python/verify_suite.py [札]          # PCC2 検証一式（10 項目。測定と同時に回さない）
+$PCCPY python/verify_pcc3_suite.py          # PCC3 v3 検証一式（ISA・スレッド・LAS/EVLR・KITTI・eps）
 $PCCPY python/regress_fixes.py              # 直した不具合の回帰（63 件）
 BENCH_N=2000000 $PCCPY python/bench_all.py  # サイズ・速度・メモリを LASzip と比べる
 BENCH_N=2000000 $PCCPY python/bench_split.py  # 幾何と属性の内訳
@@ -155,9 +179,11 @@ $PCCPY python/bench_ab.py <旧 pccnorm> <新 pccnorm>   # 2 つの二値を交�
 
 ```
 cpp/        C++ 実装（本体）
-  include/pcc/  frame・pcc2・scanmodel・rangecoder・las・normalize・geom ほか
-  src/
+  include/pcc/   PCC2（frame・pcc2・scanmodel・rangecoder・las・normalize・geom ほか）
+  include/pcc3/  PCC3 v3（mixer_coder・geom_rccd・geom_octree_mix・geom_kitti_seq・attr_pcc3・pcc3_container）
+  src/           CLI (`pccnorm`, `pcc3`)・ベンチマーク実装
   tests/fixtures/  回帰試験用の作り物のデータ
+docs/       PCC3 理論・検証記録 (`pcc3_theory_and_results.md`)
 python/     Python の対照実装・検証・ベンチ
 paper/      論文（PDF）
 scripts/    環境の用意（setup.sh）
