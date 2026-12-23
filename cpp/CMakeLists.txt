@@ -65,3 +65,16 @@ target_link_libraries(pcc3_bench_scale pcc_core)
 
 add_executable(pcc3_bench_full src/pcc3_bench_full.cpp)
 target_link_libraries(pcc3_bench_full pcc_core)
+
+# --- Optional GPU Acceleration (CUDA Tier 1 / Tier 2 / Tier 3) ---
+option(ENABLE_CUDA "Build CUDA GPU acceleration benchmark (Tier 1-3)" OFF)
+if(ENABLE_CUDA)
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  add_executable(pcc3_bench_gpu src/pcc3_bench_gpu.cu)
+  target_include_directories(pcc3_bench_gpu PRIVATE include include/pcc3)
+  target_compile_options(pcc3_bench_gpu PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler -fwrapv,-ffp-contract=off>)
+  target_link_libraries(pcc3_bench_gpu PRIVATE pcc_core)
+endif()

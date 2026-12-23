@@ -132,16 +132,34 @@ python3 python/verify_pcc3_suite.py
 
 ---
 
+## GPU ハードウェアアクセラレーション（CUDA Tier 1–3・Tesla T4 実測）
+
+純整数決定性（CPU↔GPU ビット完全一致）を維持した 3 段階 CUDA アクセラレータを実装・検証した（詳細: [docs/pcc3_gpu_acceleration.md](docs/pcc3_gpu_acceleration.md)）。
+
+| 階層 | 方式 (`cpp/include/pcc3/gpu_*`) | 2M AHN4 幾何 bpp | T4 復号 (カーネル / E2E) | 49.29M AHN4 復号 (全 17 列) | KITTI 108f 復号 |
+|---|---|---:|---|---|---|
+| **Tier 1** | 既存 `v4 fast` のチャンク並列 CUDA 移植 | 18.273–18.458 | 1.12–2.21 M/s *(ワープ発散壁)* | — | — |
+| **Tier 2** | 物理因果 DAG 予測＋**128-Lane 11-bit Warp rANS** | **20.014** (`cpu==gpu=EXACT`) | **99.0 M/s** (20.2 ms) / 54.8 M/s | **1.22 s** (40.3 M/s) / 2.69 s (`−20.2%` vs LAZ) | **104 Hz** (幾何) / **97 Hz** (全列) |
+| **Tier 3** | **GPU 並列 Order-Free 八分木** (`MW-PNC` + `GPU-IDCM`) | 26.201 *(autzen: **20.564**)* | **214.3 M/s** (9.3 ms) / 82.6 M/s | **0.31 s** (**158.8 M/s**, 幾何) | **184 Hz** (5.44 ms/f) |
+
+```bash
+# CUDA ビルド（CUDA Toolkit 11.5+ / CUB 同梱環境）
+cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_CUDA=ON && ninja -C cpp/build pcc3_bench_gpu
+./cpp/build/pcc3_bench_gpu data/raw/ahn4/31HZ1_20.LAZ --max 2000000 --t1-chunk 16384 --full --verbose
+```
+
+---
+
 ## ディレクトリ
 
 ```
 cpp/
-  include/pcc3/  PCC3 v4 本体（mixer_coder・geom_rccd・geom_octree_mix・geom_kitti_seq・attr_pcc3・pcc3_container）
+  include/pcc3/  PCC3 v4 本体＋CUDA GPU 3 階層（gpu_rans・gpu_tier1_chunk・gpu_tier2_*・gpu_tier3_octree）
   include/pcc/   共通 I/O・ストリーミング LAS/LAZ・PLY 書出・Frame・旧 PCC2 対照実装
   src/           CLI (`pcc3`, 対照用 `pccnorm`)・ベンチマーク実装
   tests/fixtures/  回帰試験用データ
 paper/           論文 4 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf）
-docs/            PCC3 v4 詳細検証記録（pcc3_theory_and_results.md）
+docs/            PCC3 v4 詳細検証記録（pcc3_theory_and_results.md）・GPU 実測（pcc3_gpu_acceleration.md）
 python/          自動検証スイート（verify_pcc3_suite.py）およびベンチマークスクリプト
 scripts/         環境構築（setup.sh）
 data/            サンプルデータ（git 管理外）
