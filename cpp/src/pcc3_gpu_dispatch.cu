@@ -1,6 +1,7 @@
 // CUDA dispatch backend for `pcc3 --profile gpu` (compiled only when -DENABLE_CUDA=ON)
 #include "pcc3/gpu_t2_host.hpp"
 #include "pcc3/gpu_tier2_cuda.cuh"
+#include "pcc3/gpu_pcc4_cuda.cuh"
 #include "pcc3/pcc4_sl_cuda.cuh"
 
 namespace pcc3_gpu {
@@ -80,6 +81,18 @@ void cuda_t2_byte8_decode(const T2Encoded& s, std::vector<uint8_t>& out_syms) {
 bool cuda_sl_gpu_decode(const uint8_t* data, size_t len, size_t n,
                         std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout) {
     return pcc4_sl_cuda_decode_impl(data, len, n, Xout, Yout, Zout);
+}
+
+bool cuda_oct_gpu_decode(const uint8_t* data, size_t len,
+                         std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout) {
+    return pcc4_gpu::pcc4_oct_cuda_decode_impl(data, len, Xout, Yout, Zout);
+}
+
+bool cuda_rgb_lod_gpu_decode(const uint8_t* data, size_t len,
+                             const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
+                             std::vector<int64_t>& dR, std::vector<int64_t>& dG, std::vector<int64_t>& dB,
+                             std::vector<int64_t>& outY) {
+    return pcc4_gpu::pcc4_rgb_lod_cuda_decode_impl(data, len, X, Y, Z, n, dR, dG, dB, outY);
 }
 
 } // namespace pcc3_gpu
