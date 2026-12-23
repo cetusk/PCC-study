@@ -1,6 +1,7 @@
 // CUDA dispatch backend for `pcc3 --profile gpu` (compiled only when -DENABLE_CUDA=ON)
 #include "pcc3/gpu_t2_host.hpp"
 #include "pcc3/gpu_tier2_cuda.cuh"
+#include "pcc3/pcc4_sl_cuda.cuh"
 
 namespace pcc3_gpu {
 
@@ -73,6 +74,12 @@ void cuda_t2_byte8_decode(const T2Encoded& s, std::vector<uint8_t>& out_syms) {
     gpu_t2_byteN_global_decode_dev<8>(ts, nullptr, d_out);
     PCC3_CUDA_CHECK(cudaMemcpy(out_syms.data(), d_out, s.n, cudaMemcpyDeviceToHost));
     cudaFree(d_out);
+}
+
+
+bool cuda_sl_gpu_decode(const uint8_t* data, size_t len, size_t n,
+                        std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout) {
+    return pcc4_sl_cuda_decode_impl(data, len, n, Xout, Yout, Zout);
 }
 
 } // namespace pcc3_gpu
