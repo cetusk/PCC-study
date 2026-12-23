@@ -27,6 +27,8 @@
 #include "pcc3/geom_octree_mix.hpp"
 #include "pcc3/geom_rccd.hpp"
 #include "pcc3/geom_sensor_lattice.hpp"
+#include "pcc3/geom_octree_pcc4.hpp"
+#include "pcc3/attr_lod_pcc4.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -200,6 +202,7 @@ enum ColMode : uint8_t {
     CM_RGB_GRP   = 5,
     CM_RAW_W     = 6,
     CM_SENSOR_2D = 7,
+    CM_RGB_LOD_P4 = 8,
     CM_GPU_COL   = 21,
     CM_GPU_BYTE8 = 22,
     CM_GPU_RGB   = 23,
@@ -1972,10 +1975,19 @@ private:
                 bool use_oct = fits_octree32(eX, eY, eZ, n);
                 body.u8(use_oct ? 1u : 0u);
                 if (use_oct) {
-                    auto gblob = OctreeMixCodec::encode_set(eX, eY, eZ, n, &perm);
+                    std::vector<uint8_t> gblob;
+                    if constexpr (!FAST && !GPU) {
+                        auto raw_oct = pcc4::OctreeCheckerboardV6::encode_set(eX, eY, eZ, n, &perm);
+                        gblob.reserve(4 + raw_oct.size());
+                        gblob.push_back('O'); gblob.push_back('C'); gblob.push_back('4'); gblob.push_back(1u);
+                        gblob.insert(gblob.end(), raw_oct.begin(), raw_oct.end());
+                        if (breakdown) breakdown->push_back({"GEOM(PCC4-OctV6)", gblob.size()});
+                    } else {
+                        gblob = OctreeMixCodec::encode_set(eX, eY, eZ, n, &perm);
+                        if (breakdown) breakdown->push_back({"GEOM(Octree-Mix)", gblob.size()});
+                    }
                     body.bytes(gblob);
                     out_geom_bytes = gblob.size() + 8;
-                    if (breakdown) breakdown->push_back({"GEOM(Octree-Mix)", gblob.size()});
                     // Permute X_ptr, Y_ptr, Z_ptr to exact octree decode order for downstream spatial attributes!
                     auto& pX = col_data["__perm_X__"]; pX.resize(n);
                     auto& pY = col_data["__perm_Y__"]; pY.resize(n);
@@ -2110,30 +2122,53 @@ private:
                 out_attr_bytes += sz;
                 if (breakdown) breakdown->push_back({"RGB(GPU-YCoCg)", sz});
             } else {
-            bool rgb_sp = !FAST && (X_ptr != nullptr) &&
-                          probe_spatial_helpful(vG.data(), nullptr, X_ptr, Y_ptr, Z_ptr, n, sx, sy);
-            body.str("RGB");
-            body.u8(CM_RGB_GRP);
-            body.u8(rgb_sp ? 1u : 0u);
-            RangeEnc enc;
-            std::vector<int64_t> dR, dG, dB, chY;
-            code_rgb_ycocg_joint<RangeEnc, true, FAST>(enc, vR.data(), vG.data(), vB.data(),
-                                                       dR, dG, dB, chY, n,
-                                                       X_ptr, Y_ptr, Z_ptr,
-                                                       ret_num.empty() ? nullptr : ret_num.data(),
-                                                       num_ret.empty() ? nullptr : num_ret.data(),
-                                                       sx, sy, rgb_sp);
-            auto bs = enc.finish();
-            body.bytes(bs);
-            col_data["__luma_Y__"] = std::move(chY);
-            decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
-            decoded_cont.push_back({"red", vR.data()});
-            decoded_cont.push_back({"green", vG.data()});
-            decoded_cont.push_back({"blue", vB.data()});
-            ++s3_cnt;
-            size_t sz = body.buf.size() - before;
-            out_attr_bytes += sz;
-            if (breakdown) breakdown->push_back({"RGB(YCoCg-R)", sz});
+            bool use_p4_lod = (!FAST && order_free && X_ptr != nullptr && n >= 256 &&
+                               pcc4::LodCheckerboardRgbV3::is_u8_rgb(vR.data(), vG.data(), vB.data(), n));
+            if (use_p4_lod) {
+                body.str("RGB");
+                body.u8(CM_RGB_LOD_P4);
+                RangeEnc enc;
+                std::vector<int64_t> dR, dG, dB, chY;
+                pcc4::LodCheckerboardRgbV3::process<RangeEnc, true>(
+                    enc, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
+                    dR, dG, dB, chY, n);
+                auto bs = enc.finish();
+                body.bytes(bs);
+                col_data["__luma_Y__"] = std::move(chY);
+                decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
+                decoded_cont.push_back({"red", vR.data()});
+                decoded_cont.push_back({"green", vG.data()});
+                decoded_cont.push_back({"blue", vB.data()});
+                ++s3_cnt;
+                size_t sz = body.buf.size() - before;
+                out_attr_bytes += sz;
+                if (breakdown) breakdown->push_back({"RGB(PCC4-LoD-V3)", sz});
+            } else {
+                bool rgb_sp = !FAST && (X_ptr != nullptr) &&
+                              probe_spatial_helpful(vG.data(), nullptr, X_ptr, Y_ptr, Z_ptr, n, sx, sy);
+                body.str("RGB");
+                body.u8(CM_RGB_GRP);
+                body.u8(rgb_sp ? 1u : 0u);
+                RangeEnc enc;
+                std::vector<int64_t> dR, dG, dB, chY;
+                code_rgb_ycocg_joint<RangeEnc, true, FAST>(enc, vR.data(), vG.data(), vB.data(),
+                                                           dR, dG, dB, chY, n,
+                                                           X_ptr, Y_ptr, Z_ptr,
+                                                           ret_num.empty() ? nullptr : ret_num.data(),
+                                                           num_ret.empty() ? nullptr : num_ret.data(),
+                                                           sx, sy, rgb_sp);
+                auto bs = enc.finish();
+                body.bytes(bs);
+                col_data["__luma_Y__"] = std::move(chY);
+                decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
+                decoded_cont.push_back({"red", vR.data()});
+                decoded_cont.push_back({"green", vG.data()});
+                decoded_cont.push_back({"blue", vB.data()});
+                ++s3_cnt;
+                size_t sz = body.buf.size() - before;
+                out_attr_bytes += sz;
+                if (breakdown) breakdown->push_back({"RGB(YCoCg-R)", sz});
+            }
             }
         }
 
@@ -2308,6 +2343,23 @@ private:
                 register_meta_dec(nm);
                 return true;
             }
+            if (mode == CM_RGB_LOD_P4) {
+                auto bs = rd.bytes();
+                if (!rd.ok || X_ptr == nullptr) return false;
+                RangeDec dec(bs.data(), bs.size());
+                std::vector<int64_t> vR, vG, vB;
+                pcc4::LodCheckerboardRgbV3::process<RangeDec, false>(
+                    dec, X_ptr, Y_ptr, Z_ptr, nullptr, nullptr, nullptr,
+                    vR, vG, vB, luma_y_keep, n);
+                decoded_cont.push_back({"__luma_Y__", luma_y_keep.data()});
+                col_vecs["red"] = std::move(vR);
+                col_vecs["green"] = std::move(vG);
+                col_vecs["blue"] = std::move(vB);
+                decoded_cont.push_back({"red", col_vecs["red"].data()});
+                decoded_cont.push_back({"green", col_vecs["green"].data()});
+                decoded_cont.push_back({"blue", col_vecs["blue"].data()});
+                return true;
+            }
             if (mode == CM_RGB_GRP) {
                 uint8_t rgb_sp = rd.u8();
                 auto bs = rd.bytes();
@@ -2412,7 +2464,11 @@ private:
 
             std::vector<int64_t> dX, dY, dZ;
             if (use_oct) {
-                if (!OctreeMixCodec::decode_set(gblob.data(), gblob.size(), dX, dY, dZ) || dX.size() != n) {
+                bool is_p4_oct = (gblob.size() >= 4 && gblob[0] == 'O' && gblob[1] == 'C' && gblob[2] == '4' && gblob[3] == 1u);
+                bool ok_oct = is_p4_oct
+                    ? pcc4::OctreeCheckerboardV6::decode_set(gblob.data() + 4, gblob.size() - 4, dX, dY, dZ)
+                    : OctreeMixCodec::decode_set(gblob.data(), gblob.size(), dX, dY, dZ);
+                if (!ok_oct || dX.size() != n) {
                     err = "PCC3: octree geom decode failed";
                     return false;
                 }

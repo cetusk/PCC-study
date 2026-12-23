@@ -58,7 +58,7 @@
   - **`--profile gpu`（2-Wave 128–512 ストリーム rANS）**: 幾何 **`7.596 bpp`**（128 st, CPU 1c **110.8 Hz** / T4 **72.8 Hz**）〜 **`7.998 bpp`**（512 st, T4 **145.0 Hz / 17.7 Mpts/s**）、CPU ビルドと CUDA ビルドで `.pcc3` アーカイブ SHA-256・クロス復号生 `.bin` SHA-256 完全一致。
 - **地上型 TLS（Würzburg RIEGL VZ-400 `lecturehall`, 200 万点）**: 2 変数因果平面 RLS により単一チャンク **`42.619 bpp`**（ピーク RAM 200 MB）、8 チャンク並列 (`250k`, 8t) でも **`45.516 bpp`**（復号 `2.31s`）。
 - **RGB＋強度付き公開 LiDAR（Zenodo）**: `flexigrobots_l1.laz`（2M 点・RGB+Int）**`57.448 bpp`**（LAZ 比 `−6.51%`）、`tava.laz`（2M 点・RGB+Int+NIR）**`79.408 bpp`**（LAZ 比 `−7.09%`）。
-- **順序破棄モード（`--order-free`: `Octree-Mix`＋Morton 順属性）**: `posidonia.laz`（RGB＋法線 3 列）で順序保存 `78.78 bpp` → **`62.64 bpp`（`−20.5%`、符号化 `1.47×` 高速化）**、全点＋全属性マルチセット完全一致。
+- **順序破棄モード（`--order-free`, PCC4 Track B: `OctreeCheckerboardV6`＋`LodCheckerboardRgbV3`）**: 48 通り $O_h$ 対称 Steerable オンライン 3D 疎畳み込み＋8 フェーズ市松八分木（`geom_octree_pcc4.hpp`）と 3-Wave ハイブリッド LoD 市松 RGB 符号器（`attr_lod_pcc4.hpp`）により、**外部学習重みゼロ・GPU 不要・復号 `libm` ゼロ**のまま公式 MPEG G-PCC (`tmc13 v23.0-rc2` CTC Lossless) を **7/7 全データセットで撃破**：8iVFB v2 4 雲平均 **幾何 `0.6367 bpp`（G-PCC 比 `−15.80%`、CVPR'22 `SparsePCGC` 超え・CVPR'25 `RENO` 並び）／合計 `8.3360 bpp`（G-PCC 比 `−9.33%`・旧 PCC3 比 `−24.43%`）**、Owlii 11-bit `dancer`（2.59M 点）**幾何 `−22.62%`・RGB `−11.51%`・合計 `−12.36%`**、`ScanNet` 合計 **`−13.08%`**、`SensatUrban` 合計 **`−8.81%`**（詳細: [docs/pcc4_orderfree_lod.md](docs/pcc4_orderfree_lod.md)）。`posidonia.laz` でも順序保存 `78.78 bpp` → **`62.64 bpp`（`−20.5%`）**、`--profile fast` で従来の高速 `Octree-Mix` も利用可能。
 
 ---
 
@@ -66,7 +66,7 @@
 
 - **因子分解コンテキスト混合 (`mixer_coder.hpp`)**: 残差を「0 判定・符号・桁数 $k$・上位仮数部・デッドゾーン下位ビット」に分離し、純整数固定小数点の 6 入力 `LogisticMixer<6>`＋`SseTable`（`--profile max`）または軽量線形ブレンド（`--profile fast`）で符号化する。
 - **光線結合条件付き座標復号＋2 変数平面 RLS (`geom_rccd.hpp`)**: ALS 複数戻りでは $Z \to (X, Y)$、回転 LiDAR では支配水平軸 $v_0 \to v_1 \to Z$ を予測。純 `__int128` 2 変数因果平面 RLS・純整数 3-Shear 可逆回転 (`IntRot3`)・軸別差分 GCD・2 層 DSM/DTM 空間ハッシュを対数ビットコスト EMA でオンライン選択する。
-- **順序破棄モード (`geom_octree_mix.hpp`)**: `--order-free` 指定時は 18 近傍対角勾配＋3 軸平面モード＋IDCM の `Octree-Mix` で幾何を符号化し、全属性を正確な復号順（Morton/BFS 順）に並べ替えて物理 DAG 属性符号器で圧縮する。
+- **順序破棄モード (`geom_octree_pcc4.hpp`, `attr_lod_pcc4.hpp`, `geom_octree_mix.hpp`)**: `--order-free`（既定 `max` プロファイル）では 8 フェーズ市松八分木＋$O_h$ 対称 Steerable オンライン 3D 疎畳み込み（`PCC4-OctV6`）で幾何を符号化し、8-bit RGB 属性は Morton 3-Wave ハイブリッド LoD＋厳密有界 `Y→Cg→Co`＋Q4 多エキスパート LMS＋`CfL-3D`（`PCC4-LoD-V3`）で圧縮する（`--profile fast` は高速 `Octree-Mix`、旧 `0xC3` ストリームも完全後方互換復号）。
 - **アウトオブコア・ストリーミング & 空間 BBox 索引 (`pcc3_container.hpp`, `las.cpp`, `frame.cpp`)**: v4 フッター形式により、チャンクごとの厳密 3D BBox とファイルオフセットを記録。大規模 LAS/LAZ の 1 パス並列ストリーミング圧縮・復号・検証（ピーク RSS < 500 MB）、`pcc3 info`（3.9 ms）、`unpack --bbox` 空間部分復号、`.ply` バイナリ出力、誤差上限保証（`--eps`）を一貫して提供する。
 
 ---
