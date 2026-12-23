@@ -51,7 +51,11 @@
 
 ### 車載 LiDAR・地上型 TLS・RGB/法線点群（順序保存 & `--order-free`）
 
-- **車載 LiDAR（KITTI `drive_0001`, 108 frame / 13,178,862 点）**: 順序保存のまま幾何 **`14.470 bpp`**（17.90s、ピーク RAM 27.8 MB、108/108 `rt=OK`）。フルファイル（`000000.bin`）は **`19.230 bpp`** で元の `.bin` と SHA-256 完全一致。
+- **車載 LiDAR（KITTI `drive_0001`, 108 frame / 13,178,862 点）— PCC4-SensorLattice（2026-12 ブレイクスルー）**:
+  - 100% ブラインド・工場校正メタデータゼロ・**点の入力順 100% 保存**・復号時 `libm` ゼロの **2-Wave 偶奇チェッカーボード双方向射影補間＋ゼロゲート・ダイオード利得校正 2D 強度符号化** を `pcc3` に統合（詳細: [docs/pcc4_sensor_lattice.md](docs/pcc4_sensor_lattice.md)）。
+  - **`--profile max`**: 幾何 **`6.899 bpp`**（18.0 Hz CPU 1c）・強度 **`4.380 bpp`**・フル `.bin` **`11.279 bpp`**（**11.35× 可逆圧縮**、従来 PCC3 v4 `19.230 bpp` 比 **−41.35%**、生 `.bin` SHA-256 完全一致）。
+  - **MPEG G-PCC `tmc13 v23.0-rc2`（64ch 校正済み・順序破棄 `PredGeom+Angular` = 幾何 `10.600` / 合計 `15.333 bpp`）** に対し、ブラインド・順序保存のまま **幾何 −34.92%（3.1× 高速復号）・合計 −26.44%（3.0× 高速復号）** で圧勝。
+  - **`--profile gpu`（2-Wave 128–512 ストリーム rANS）**: 幾何 **`7.596 bpp`**（128 st, CPU 1c **110.8 Hz** / T4 **72.8 Hz**）〜 **`7.998 bpp`**（512 st, T4 **145.0 Hz / 17.7 Mpts/s**）、CPU ビルドと CUDA ビルドで `.pcc3` アーカイブ SHA-256・クロス復号生 `.bin` SHA-256 完全一致。
 - **地上型 TLS（Würzburg RIEGL VZ-400 `lecturehall`, 200 万点）**: 2 変数因果平面 RLS により単一チャンク **`42.619 bpp`**（ピーク RAM 200 MB）、8 チャンク並列 (`250k`, 8t) でも **`45.516 bpp`**（復号 `2.31s`）。
 - **RGB＋強度付き公開 LiDAR（Zenodo）**: `flexigrobots_l1.laz`（2M 点・RGB+Int）**`57.448 bpp`**（LAZ 比 `−6.51%`）、`tava.laz`（2M 点・RGB+Int+NIR）**`79.408 bpp`**（LAZ 比 `−7.09%`）。
 - **順序破棄モード（`--order-free`: `Octree-Mix`＋Morton 順属性）**: `posidonia.laz`（RGB＋法線 3 列）で順序保存 `78.78 bpp` → **`62.64 bpp`（`−20.5%`、符号化 `1.47×` 高速化）**、全点＋全属性マルチセット完全一致。

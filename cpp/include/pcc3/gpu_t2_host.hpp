@@ -414,6 +414,10 @@ inline T2Encoded t2_byte8_encode_auto(const uint8_t* syms, size_t n) {
     return host_t2_byte8_encode(syms, n);
 #endif
 }
+#ifdef PCC3_USE_CUDA
+bool cuda_sl_gpu_decode(const uint8_t* data, size_t len, size_t n,
+                        std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout);
+#endif
 inline void t2_byte8_decode_auto(const T2Encoded& s, std::vector<uint8_t>& out_syms) {
 #ifdef PCC3_USE_CUDA
     cuda_t2_byte8_decode(s, out_syms);

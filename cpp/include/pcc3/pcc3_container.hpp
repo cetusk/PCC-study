@@ -26,6 +26,7 @@
 #include "pcc3/gpu_t2_host.hpp"
 #include "pcc3/geom_octree_mix.hpp"
 #include "pcc3/geom_rccd.hpp"
+#include "pcc3/geom_sensor_lattice.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -198,6 +199,7 @@ enum ColMode : uint8_t {
     CM_SPATIAL   = 4,
     CM_RGB_GRP   = 5,
     CM_RAW_W     = 6,
+    CM_SENSOR_2D = 7,
     CM_GPU_COL   = 21,
     CM_GPU_BYTE8 = 22,
     CM_GPU_RGB   = 23,
@@ -1588,6 +1590,8 @@ private:
         const int64_t* Y_ptr = nullptr;
         const int64_t* Z_ptr = nullptr;
         int32_t sx = 8, sy = 8;
+        SensorGridMap sensor_grid;
+        bool has_sensor_grid = false;
 
         auto emit_single_col = [&](const std::string& nm, bool after_geom) {
             if (!has_col(nm) || done.count(nm)) return;
@@ -1853,6 +1857,18 @@ private:
                     }
                 }
             }
+            if (has_sensor_grid && after_geom && !GPU && ref_idx < 0 && ord_flags == 0 && nm == "intensity") {
+                auto sblob = SensorGridAttrCheckerboardCodec::encode(sensor_grid, enc_ptr);
+                if (4 + sblob.size() < raw_limit) {
+                    body.u8(CM_SENSOR_2D);
+                    body.bytes(sblob);
+                    register_meta();
+                    size_t sz = body.buf.size() - before;
+                    out_attr_bytes += sz;
+                    if (breakdown) breakdown->push_back({nm + "(PCC4-2D)", sz});
+                    return;
+                }
+            }
             bool use_sp = !FAST && after_geom && X_ptr &&
                           probe_spatial_helpful(enc_ptr, ref_ptr, X_ptr, Y_ptr, Z_ptr, n, sx, sy);
             uint8_t sflags = (use_sp ? 1u : 0u) | ord_flags;
@@ -1973,6 +1989,18 @@ private:
             }
 
             if constexpr (GPU) {
+                if (!is_lossy && geom_ord_mask == 0) {
+                    std::vector<uint8_t> slg;
+                    if (slgpu::SensorLatticeGpuCodec::encode(eX, eY, eZ, n, slg, 2)) {
+                        ByteWriter gw;
+                        gw.u8(2u); // PCC4-SensorLattice-GPU 2-Wave 128-stream rANS!
+                        gw.bytes(slg);
+                        body.bytes(gw.buf);
+                        out_geom_bytes = gw.buf.size() + 7;
+                        if (breakdown) breakdown->push_back({"GEOM(PCC4-GPU)", gw.buf.size()});
+                        return;
+                    }
+                }
                 pcc3_gpu::T2GeomAux gaux;
                 if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
                 gaux.gps_time = gps_ptr;
@@ -1986,6 +2014,21 @@ private:
                 out_geom_bytes = gw.buf.size() + 7;
                 if (breakdown) breakdown->push_back({"GEOM(GPU-rANS)", gw.buf.size()});
                 return;
+            }
+
+            if (!is_lossy && geom_ord_mask == 0) {
+                std::vector<uint8_t> sl_blob;
+                if (SensorLatticeCheckerboardCodec::encode<FAST>(eX, eY, eZ, n, sl_blob, &sensor_grid)) {
+                    std::vector<uint8_t> gblob;
+                    gblob.reserve(4 + sl_blob.size());
+                    gblob.push_back('S'); gblob.push_back('L'); gblob.push_back('4'); gblob.push_back(1u);
+                    gblob.insert(gblob.end(), sl_blob.begin(), sl_blob.end());
+                    has_sensor_grid = true;
+                    body.bytes(gblob);
+                    out_geom_bytes = gblob.size() + 7;
+                    if (breakdown) breakdown->push_back({"GEOM(PCC4-SL)", gblob.size()});
+                    return;
+                }
             }
 
             GeomAux gaux;
@@ -2124,6 +2167,8 @@ private:
         const int64_t* Y_ptr = nullptr;
         const int64_t* Z_ptr = nullptr;
         int32_t sx = 8, sy = 8;
+        SensorGridMap sensor_grid;
+        bool has_sensor_grid = false;
 
         auto register_meta_dec = [&](const std::string& nm) {
             bool is_meta = (nm == "bit_fields" || nm == "gps_time" || nm == "classification" || nm == "point_source_id");
@@ -2254,6 +2299,15 @@ private:
                 register_meta_dec(nm);
                 return true;
             }
+            if (mode == CM_SENSOR_2D) {
+                auto bs = rd.bytes();
+                if (!rd.ok || !has_sensor_grid) return false;
+                std::vector<int64_t> vec;
+                SensorGridAttrCheckerboardCodec::decode(bs.data(), bs.size(), sensor_grid, vec);
+                col_vecs[nm] = std::move(vec);
+                register_meta_dec(nm);
+                return true;
+            }
             if (mode == CM_RGB_GRP) {
                 uint8_t rgb_sp = rd.u8();
                 auto bs = rd.bytes();
@@ -2365,21 +2419,39 @@ private:
             } else if constexpr (GPU) {
                 ByteReader gr(gblob.data(), gblob.size());
                 uint8_t is_orig = gr.u8();
-                pcc3_gpu::T2Encoded enc;
-                if (!read_t2_encoded(gr, n, enc)) { err = "PCC3: truncated gpu geom"; return false; }
-                pcc3_gpu::T2GeomAux gaux;
-                if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
-                gaux.gps_time = gps_ptr;
-                gaux.is_orig  = is_orig;
-                pcc3_gpu::t2_geom_decode_auto(enc, gaux, dX, dY, dZ);
+                if (is_orig == 2u) {
+                    auto slg = gr.bytes();
+                    if (!gr.ok) { err = "PCC3: truncated pcc4 gpu geom"; return false; }
+#ifdef PCC3_USE_CUDA
+                    if (!pcc3_gpu::cuda_sl_gpu_decode(slg.data(), slg.size(), n, dX, dY, dZ)) {
+#else
+                    if (!slgpu::SensorLatticeGpuCodec::decode_cpu(slg.data(), slg.size(), n, dX, dY, dZ)) {
+#endif
+                        err = "PCC3: pcc4 gpu geom decode failed";
+                        return false;
+                    }
+                } else {
+                    pcc3_gpu::T2Encoded enc;
+                    if (!read_t2_encoded(gr, n, enc)) { err = "PCC3: truncated gpu geom"; return false; }
+                    pcc3_gpu::T2GeomAux gaux;
+                    if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
+                    gaux.gps_time = gps_ptr;
+                    gaux.is_orig  = is_orig;
+                    pcc3_gpu::t2_geom_decode_auto(enc, gaux, dX, dY, dZ);
+                }
             } else {
-                GeomAux gaux;
-                if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
-                gaux.gps_time = gps_ptr;
-                if (source_kind == "kitti") gaux.origin_lidar = true;
-                if (!GeomRccdCodec::decode(gblob.data(), gblob.size(), n, dX, dY, dZ, gaux)) {
-                    err = "PCC3: geom decode failed";
-                    return false;
+                if (gblob.size() >= 4 && gblob[0] == 'S' && gblob[1] == 'L' && gblob[2] == '4' && gblob[3] == 1u) {
+                    SensorLatticeCheckerboardCodec::decode(gblob.data() + 4, gblob.size() - 4, n, dX, dY, dZ, &sensor_grid);
+                    has_sensor_grid = true;
+                } else {
+                    GeomAux gaux;
+                    if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
+                    gaux.gps_time = gps_ptr;
+                    if (source_kind == "kitti") gaux.origin_lidar = true;
+                    if (!GeomRccdCodec::decode(gblob.data(), gblob.size(), n, dX, dY, dZ, gaux)) {
+                        err = "PCC3: geom decode failed";
+                        return false;
+                    }
                 }
             }
             if (is_lossy) {
