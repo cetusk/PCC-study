@@ -2,7 +2,7 @@
 
 実運用データ（航空 LiDAR・車載 LiDAR・地上型スキャナ・三角測量スキャナ・RGB/法線点群）を対象に、
 「どこにビットが使われているか」を実測し、そこから設計した完全可逆・決定論的の点群符号器 **PCC3 v4** と、
-研究の成果をまとめた論文 4 本を置いている。
+研究の成果をまとめた論文 5 本を置いている。
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
 
@@ -16,6 +16,7 @@
 | 2026-09 | [A Representation Normalization Layer for Point Cloud Compression](paper/pcc.pdf) | 符号化の前段に置く可逆写像の族と、恒等写像を含む実測選択による非劣化保証（自前容器 PCC2 を含む） |
 | 2026-09 | [Input Order Is an Uncontrolled Variable in Lossless Point Cloud Compression Benchmarks](paper/order.pdf) | 点の並びが可逆符号器の比較を左右することを、8 通りの順序・4 符号器・17 ファイルの 41 ブロック（計 324 行）で示す |
 | 2026-12 | [Ray-Coupled Context Mixing and Physical-DAG Streaming for Bit-Exact Point Cloud Compression](paper/pcc3.pdf) | **PCC3 v4**: 純整数固定小数点ロジスティック文脈混合・光線結合条件付き座標復号（RCCD-MoE）・2 変数因果平面 RLS・アウトオブコアストリーミング＆3D BBox 空間索引・順序破棄（`--order-free`）・決定性マルチコア並列・高速プロファイル・誤差上限保証（`--eps`）の理論と全実測 |
+| 2026-12 | [Breaking the Serial Entropy Wall: Pure-Integer Deterministic GPU Acceleration for Point Cloud Compression](paper/pcc3_gpu.pdf) | **PCC3 GPU（Tier 1–3）**: 直列レンジ符号のワープ発散壁の実証（Tier 1）・物理因果 DAG レジスタ予測＋128 レーン 11-bit Warp-Interleaved rANS と CLI 統合（`--profile gpu`, CPU↔CUDA SHA-256 完全一致, Tier 2）・100% GPU 並列 Order-Free 八分木（`MW-PNC`＋`GPU-IDCM`, Tier 3）の理論証明と Tesla T4 全実測 |
 
 ---
 
@@ -102,6 +103,9 @@ cmake -S . -B build_clang  -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPI
 # 高速プロファイル（省メモリ＆高速往復・完全可逆）
 ./cpp/build/pcc3 pack   input.laz output.pcc3 --profile fast --chunk 250000 --threads 8 --verify
 
+# GPU プロファイル（Tier 2 Warp-rANS: CPU ビルド／CUDA ビルド間で .pcc3 SHA-256 完全一致）
+./cpp/build/pcc3 pack   input.laz output.pcc3 --profile gpu  --chunk 250000 --stream --verify
+
 # 順序破棄モード（RGB/法線など時間属性のない空間点群に最適・マルチセット完全可逆）
 ./cpp/build/pcc3 pack   input.laz output.pcc3 --order-free --verify
 
@@ -120,7 +124,7 @@ python3 python/verify_pcc3_suite.py
 
 | オプション | 内容 |
 |---|---|
-| `--profile max\|fast` | `max`（既定）: ロジスティック文脈混合＋SSE による最高圧縮 / `fast`: 軽量ブレンドによる高速符号化・復号 |
+| `--profile max\|fast\|gpu` | `max`（既定）: ロジスティック文脈混合＋SSE による最高圧縮 / `fast`: 軽量ブレンド高速版 / `gpu`: Tier 2 128-Lane 11-bit Warp-rANS（CPU/CUDA 間で SHA-256 完全一致） |
 | `--chunk N` | チャンク点数（`0` で単一チャンク、未指定時は大規模点群で自動分割） |
 | `--threads T` | 並列スレッド数（出力ビット列は `T` によらず完全一致） |
 | `--order-free` | 順序破棄モード（`Octree-Mix` 幾何＋Morton 順属性、全点＋全属性マルチセット完全一致） |
@@ -134,7 +138,7 @@ python3 python/verify_pcc3_suite.py
 
 ## GPU ハードウェアアクセラレーション（CUDA Tier 1–3・Tesla T4 実測）
 
-純整数決定性（CPU↔GPU ビット完全一致）を維持した 3 段階 CUDA アクセラレータを実装・検証した（詳細: [docs/pcc3_gpu_acceleration.md](docs/pcc3_gpu_acceleration.md)）。
+純整数決定性（CPU↔GPU ビット完全一致）を維持した 3 段階 CUDA アクセラレータを実装・検証し、Tier 2 を `pcc3 --profile gpu` として正式統合した（論文: [paper/pcc3_gpu.pdf](paper/pcc3_gpu.pdf)、詳細実測: [docs/pcc3_gpu_acceleration.md](docs/pcc3_gpu_acceleration.md)）。
 
 | 階層 | 方式 (`cpp/include/pcc3/gpu_*`) | 2M AHN4 幾何 bpp | T4 復号 (カーネル / E2E) | 49.29M AHN4 復号 (全 17 列) | KITTI 108f 復号 |
 |---|---|---:|---|---|---|
@@ -143,8 +147,9 @@ python3 python/verify_pcc3_suite.py
 | **Tier 3** | **GPU 並列 Order-Free 八分木** (`MW-PNC` + `GPU-IDCM`) | 26.201 *(autzen: **20.564**)* | **214.3 M/s** (9.3 ms) / 82.6 M/s | **0.31 s** (**158.8 M/s**, 幾何) | **184 Hz** (5.44 ms/f) |
 
 ```bash
-# CUDA ビルド（CUDA Toolkit 11.5+ / CUB 同梱環境）
-cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_CUDA=ON && ninja -C cpp/build pcc3_bench_gpu
+# CUDA ビルド（CUDA Toolkit 11.5+ / CUB 同梱環境: pcc3 CLI と pcc3_bench_gpu を同時ビルド）
+cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_CUDA=ON && ninja -C cpp/build pcc3 pcc3_bench_gpu
+./cpp/build/pcc3 pack data/raw/ahn4/31HZ1_20.LAZ out.pcc3 --profile gpu --chunk 250000 --stream --verify
 ./cpp/build/pcc3_bench_gpu data/raw/ahn4/31HZ1_20.LAZ --max 2000000 --t1-chunk 16384 --full --verbose
 ```
 
@@ -158,7 +163,7 @@ cpp/
   include/pcc/   共通 I/O・ストリーミング LAS/LAZ・PLY 書出・Frame・旧 PCC2 対照実装
   src/           CLI (`pcc3`, 対照用 `pccnorm`)・ベンチマーク実装
   tests/fixtures/  回帰試験用データ
-paper/           論文 4 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf）
+paper/           論文 5 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf・pcc3_gpu.pdf）
 docs/            PCC3 v4 詳細検証記録（pcc3_theory_and_results.md）・GPU 実測（pcc3_gpu_acceleration.md）
 python/          自動検証スイート（verify_pcc3_suite.py）およびベンチマークスクリプト
 scripts/         環境構築（setup.sh）

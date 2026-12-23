@@ -84,13 +84,29 @@
 
 ---
 
-## 6. ビルドと再現手順
+## 6. `pcc3 --profile gpu` CLI 統合と CPU↔CUDA SHA-256 完全一致検証
+
+Tier 2（128-Lane 11-bit Warp-Interleaved rANS）を `Pcc3Container`（`pflags & 8`）および `pcc3` CLI の `--profile gpu` として統合した（`gpu_t2_host.hpp` + `pcc3_gpu_dispatch.cu`）。`-DENABLE_CUDA=OFF` の CPU 専用ビルドと `-DENABLE_CUDA=ON` の CUDA ビルド（Tesla T4）で同一入力を圧縮・クロス復号した全 7 ケースの結果：
+
+| テストケース | オプション | bpp | 出力サイズ | `.pcc3` SHA-256 先頭 | CPU==CUDA / クロス復号 |
+|---|---|---:|---:|---|---|
+| `eb_fixture.las` (ExtraBytes) | `--profile gpu` | 55.7520 | 13,938 B | `662bc1d6...` | **EXACT / PASS** |
+| `plane.laz` (28,185 点) | `--profile gpu` | 19.6314 | 69,164 B | `77ed0556...` | **EXACT / PASS** |
+| `red-rocks` (2M, 13列+RGB) | `--chunk 250000 --threads 1` | 20.9869 | 5,246,718 B | `9cac22a8...` | **EXACT / PASS** |
+| `red-rocks` (2M, 13列+RGB) | `--chunk 250000 --threads 4` | 20.9869 | 5,246,718 B | `9cac22a8...` | **EXACT / PASS** (`1t==4t`) |
+| `red-rocks` (2M, 13列+RGB) | `--stream --chunk 250000` + `info` | 20.9869 | 5,246,718 B | `9cac22a8...` | **EXACT / PASS** |
+| `workshop` (2M, 10列) | `--chunk 250000 --eps 0.008` | 35.3320 | 8,833,010 B | `8dff75b2...` | **EXACT / PASS** |
+| `KITTI 000000.bin` (生 `.bin`) | `--profile gpu` | 22.9774 | 347,576 B | `7288ef51...` | **EXACT / PASS** (元 `.bin` `c105962f...`) |
+
+---
+
+## 7. ビルドと再現手順
 
 CUDA Toolkit（11.5 以降、CUB 同梱）がある環境では CMake に `-DENABLE_CUDA=ON` を渡すか、`nvcc` で直接ビルドできます：
 
 ```bash
 cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_CUDA=ON
-ninja -C cpp/build pcc3_bench_gpu
+ninja -C cpp/build pcc3 pcc3_bench_gpu
 
 # 2M 点 AHN4 (全 3 階層 + CPU==GPU 厳密一致 + 全 17 列)
 ./cpp/build/pcc3_bench_gpu data/raw/ahn4/31HZ1_20.LAZ --max 2000000 --t1-chunk 16384 --full --verbose
