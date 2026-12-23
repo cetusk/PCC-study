@@ -23,6 +23,7 @@
 #include "pcc/frame.hpp"
 #include "pcc/las.hpp"
 #include "pcc3/attr_pcc3.hpp"
+#include "pcc3/gpu_t2_host.hpp"
 #include "pcc3/geom_octree_mix.hpp"
 #include "pcc3/geom_rccd.hpp"
 #include <algorithm>
@@ -190,14 +191,35 @@ inline bool probe_ieee_ord_helpful(const int64_t* v, size_t n, bool is_f32) {
 }
 
 enum ColMode : uint8_t {
-    CM_CONST    = 0,
-    CM_DUP      = 1,
-    CM_DISCRETE = 2,
-    CM_GPSTIME  = 3,
-    CM_SPATIAL  = 4,
-    CM_RGB_GRP  = 5,
-    CM_RAW_W    = 6,
+    CM_CONST     = 0,
+    CM_DUP       = 1,
+    CM_DISCRETE  = 2,
+    CM_GPSTIME   = 3,
+    CM_SPATIAL   = 4,
+    CM_RGB_GRP   = 5,
+    CM_RAW_W     = 6,
+    CM_GPU_COL   = 21,
+    CM_GPU_BYTE8 = 22,
+    CM_GPU_RGB   = 23,
 };
+
+inline void write_t2_encoded(ByteWriter& bw, const pcc3_gpu::T2Encoded& enc) {
+    bw.u32((uint32_t)enc.block_offsets.size());
+    for (uint32_t o : enc.block_offsets) bw.u32(o);
+    bw.bytes(enc.global_tbl);
+    bw.bytes(enc.payload);
+}
+
+inline bool read_t2_encoded(ByteReader& rd, size_t n, pcc3_gpu::T2Encoded& out) {
+    out.n = n;
+    uint32_t nbo = rd.u32();
+    if (!rd.ok) return false;
+    out.block_offsets.resize(nbo);
+    for (uint32_t i = 0; i < nbo; ++i) out.block_offsets[i] = rd.u32();
+    out.global_tbl = rd.bytes();
+    out.payload    = rd.bytes();
+    return rd.ok;
+}
 
 struct BBox3D {
     double min_x = 0, min_y = 0, min_z = 0;
@@ -216,6 +238,7 @@ struct ChunkIndexEntry {
 struct ArchiveIndex {
     uint8_t version = 4;
     bool fast_profile = false;
+    bool gpu_profile = false;
     bool is_lossy = false;
     bool order_free = false;
     uint64_t n = 0;
@@ -239,6 +262,7 @@ struct ArchiveIndex {
 
 struct PackOptions {
     bool fast_profile = false; // true = --profile fast
+    bool gpu_profile = false;  // true = --profile gpu (Tier 2 Warp-Interleaved rANS)
     size_t chunk_size = 0;     // 0 = auto (single chunk <= 2.5M, else 500k/1M)
     int threads = 1;           // deterministic multi-core parallelism (>= 1)
     double eps = 0.0;          // > 0 = guaranteed bounded 3D Euclidean error [m]
@@ -509,6 +533,7 @@ public:
         idx = ArchiveIndex{};
         idx.version = VERSION;
         idx.fast_profile = (pflags & 1u) != 0;
+        idx.gpu_profile = (pflags & 8u) != 0;
         idx.is_lossy     = (pflags & 2u) != 0;
         idx.order_free   = (pflags & 4u) != 0;
         idx.n = rd.u64();
@@ -644,18 +669,24 @@ public:
                 size_t beg = ci * chunk_sz;
                 size_t end = std::min(N, beg + chunk_sz);
                 ChunkResult res;
-                if (opts.fast_profile) {
-                    res.blob = pack_chunk<true>(fr, beg, end, qstep, is_lossy, opts.order_free,
-                                                res.geom_bytes, res.attr_bytes,
-                                                res.max_err2, res.sum_err2,
-                                                res.min_xyz, res.max_xyz,
-                                                (stats && num_chunks == 1) ? &res.breakdown : nullptr);
+                if (opts.gpu_profile) {
+                    res.blob = pack_chunk<2>(fr, beg, end, qstep, is_lossy, opts.order_free,
+                                             res.geom_bytes, res.attr_bytes,
+                                             res.max_err2, res.sum_err2,
+                                             res.min_xyz, res.max_xyz,
+                                             (stats && num_chunks == 1) ? &res.breakdown : nullptr);
+                } else if (opts.fast_profile) {
+                    res.blob = pack_chunk<1>(fr, beg, end, qstep, is_lossy, opts.order_free,
+                                             res.geom_bytes, res.attr_bytes,
+                                             res.max_err2, res.sum_err2,
+                                             res.min_xyz, res.max_xyz,
+                                             (stats && num_chunks == 1) ? &res.breakdown : nullptr);
                 } else {
-                    res.blob = pack_chunk<false>(fr, beg, end, qstep, is_lossy, opts.order_free,
-                                                 res.geom_bytes, res.attr_bytes,
-                                                 res.max_err2, res.sum_err2,
-                                                 res.min_xyz, res.max_xyz,
-                                                 (stats && num_chunks == 1) ? &res.breakdown : nullptr);
+                    res.blob = pack_chunk<0>(fr, beg, end, qstep, is_lossy, opts.order_free,
+                                             res.geom_bytes, res.attr_bytes,
+                                             res.max_err2, res.sum_err2,
+                                             res.min_xyz, res.max_xyz,
+                                             (stats && num_chunks == 1) ? &res.breakdown : nullptr);
                 }
                 chunks[ci] = std::move(res);
             }
@@ -681,6 +712,7 @@ public:
         ArchiveIndex idx;
         idx.version = VERSION;
         idx.fast_profile = opts.fast_profile;
+        idx.gpu_profile = opts.gpu_profile;
         idx.is_lossy = is_lossy;
         idx.order_free = opts.order_free;
         idx.n = fr.n;
@@ -721,7 +753,7 @@ public:
         ByteWriter hdr;
         hdr.u32(MAGIC);
         hdr.u8(VERSION);
-        uint8_t pflags = (opts.fast_profile ? 1u : 0u) | (is_lossy ? 2u : 0u) | (opts.order_free ? 4u : 0u);
+        uint8_t pflags = (opts.fast_profile ? 1u : 0u) | (is_lossy ? 2u : 0u) | (opts.order_free ? 4u : 0u) | (opts.gpu_profile ? 8u : 0u);
         hdr.u8(pflags);
         hdr.u64(footer_off);
 
@@ -770,7 +802,7 @@ public:
         FILE* fp = std::fopen(out_path.c_str(), "wb");
         if (!fp) { err = "PCC3: cannot open output " + out_path; return false; }
 
-        uint8_t pflags = (opts.fast_profile ? 1u : 0u) | (is_lossy ? 2u : 0u) | (opts.order_free ? 4u : 0u);
+        uint8_t pflags = (opts.fast_profile ? 1u : 0u) | (is_lossy ? 2u : 0u) | (opts.order_free ? 4u : 0u) | (opts.gpu_profile ? 8u : 0u);
         {
             ByteWriter hdr;
             hdr.u32(MAGIC); hdr.u8(VERSION); hdr.u8(pflags); hdr.u64(0);
@@ -782,6 +814,7 @@ public:
         ArchiveIndex idx;
         idx.version = VERSION;
         idx.fast_profile = opts.fast_profile;
+        idx.gpu_profile = opts.gpu_profile;
         idx.is_lossy = is_lossy;
         idx.order_free = opts.order_free;
         idx.n = total_n;
@@ -832,14 +865,18 @@ public:
                     size_t bi = next_b.fetch_add(1);
                     if (bi >= batch.size()) break;
                     auto& it = batch[bi];
-                    if (opts.fast_profile) {
-                        it.blob = pack_chunk<true>(it.fr, 0, (size_t)it.fr.n, qstep, is_lossy, opts.order_free,
-                                                   it.geom_bytes, it.attr_bytes, it.max_err2, it.sum_err2,
-                                                   it.min_xyz, it.max_xyz, nullptr);
+                    if (opts.gpu_profile) {
+                        it.blob = pack_chunk<2>(it.fr, 0, (size_t)it.fr.n, qstep, is_lossy, opts.order_free,
+                                                it.geom_bytes, it.attr_bytes, it.max_err2, it.sum_err2,
+                                                it.min_xyz, it.max_xyz, nullptr);
+                    } else if (opts.fast_profile) {
+                        it.blob = pack_chunk<1>(it.fr, 0, (size_t)it.fr.n, qstep, is_lossy, opts.order_free,
+                                                it.geom_bytes, it.attr_bytes, it.max_err2, it.sum_err2,
+                                                it.min_xyz, it.max_xyz, nullptr);
                     } else {
-                        it.blob = pack_chunk<false>(it.fr, 0, (size_t)it.fr.n, qstep, is_lossy, opts.order_free,
-                                                    it.geom_bytes, it.attr_bytes, it.max_err2, it.sum_err2,
-                                                    it.min_xyz, it.max_xyz, nullptr);
+                        it.blob = pack_chunk<0>(it.fr, 0, (size_t)it.fr.n, qstep, is_lossy, opts.order_free,
+                                                it.geom_bytes, it.attr_bytes, it.max_err2, it.sum_err2,
+                                                it.min_xyz, it.max_xyz, nullptr);
                     }
                     it.fr.col.clear(); // immediately free decoded chunk columns!
                 }
@@ -970,13 +1007,17 @@ public:
                     if (bi >= bsz) break;
                     std::string lerr;
                     std::unordered_map<std::string, std::vector<int64_t>> cols;
-                    bool ok = idx.fast_profile
-                        ? unpack_chunk<true>(raw_blobs[bi].data(), raw_blobs[bi].size(), cnts[bi],
-                                             idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
-                                             idx.is_lossy, idx.order_free, cols, lerr)
-                        : unpack_chunk<false>(raw_blobs[bi].data(), raw_blobs[bi].size(), cnts[bi],
+                    bool ok = idx.gpu_profile
+                        ? unpack_chunk<2>(raw_blobs[bi].data(), raw_blobs[bi].size(), cnts[bi],
+                                          idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
+                                          idx.is_lossy, idx.order_free, cols, lerr)
+                        : (idx.fast_profile
+                            ? unpack_chunk<1>(raw_blobs[bi].data(), raw_blobs[bi].size(), cnts[bi],
                                               idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
-                                              idx.is_lossy, idx.order_free, cols, lerr);
+                                              idx.is_lossy, idx.order_free, cols, lerr)
+                            : unpack_chunk<0>(raw_blobs[bi].data(), raw_blobs[bi].size(), cnts[bi],
+                                              idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
+                                              idx.is_lossy, idx.order_free, cols, lerr));
                     std::vector<uint8_t>().swap(raw_blobs[bi]);
                     if (!ok) {
                         any_fail.store(true);
@@ -1116,13 +1157,17 @@ public:
                     const auto& ce = idx.chunks[c0 + bi];
                     std::string lerr;
                     std::unordered_map<std::string, std::vector<int64_t>> cols;
-                    bool ok = idx.fast_profile
-                        ? unpack_chunk<true>(blobs[bi].data(), blobs[bi].size(), ce.cnt,
-                                             idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
-                                             idx.is_lossy, idx.order_free, cols, lerr)
-                        : unpack_chunk<false>(blobs[bi].data(), blobs[bi].size(), ce.cnt,
+                    bool ok = idx.gpu_profile
+                        ? unpack_chunk<2>(blobs[bi].data(), blobs[bi].size(), ce.cnt,
+                                          idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
+                                          idx.is_lossy, idx.order_free, cols, lerr)
+                        : (idx.fast_profile
+                            ? unpack_chunk<1>(blobs[bi].data(), blobs[bi].size(), ce.cnt,
                                               idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
-                                              idx.is_lossy, idx.order_free, cols, lerr);
+                                              idx.is_lossy, idx.order_free, cols, lerr)
+                            : unpack_chunk<0>(blobs[bi].data(), blobs[bi].size(), ce.cnt,
+                                              idx.geom, idx.geom_repr, idx.source_kind, idx.qstep,
+                                              idx.is_lossy, idx.order_free, cols, lerr));
                     if (!ok) {
                         any_fail.store(true);
                         std::lock_guard<std::mutex> lk(mu);
@@ -1313,6 +1358,7 @@ public:
         } else if (ver == VERSION_V3) {
             idx.version = VERSION_V3;
             idx.fast_profile = (pflags & 1u) != 0;
+        idx.gpu_profile = (pflags & 8u) != 0;
             idx.is_lossy     = (pflags & 2u) != 0;
             idx.order_free   = false;
             idx.n = rd.u64();
@@ -1401,11 +1447,14 @@ public:
 
         if (num_chunks == 1) {
             std::unordered_map<std::string, std::vector<int64_t>> cols_out;
-            bool ok = idx.fast_profile
-                ? unpack_chunk<true>(data + idx.chunks[0].off, idx.chunks[0].sz, N, fr.geom, fr.geom_repr,
-                                     fr.source_kind, idx.qstep, idx.is_lossy, idx.order_free, cols_out, err)
-                : unpack_chunk<false>(data + idx.chunks[0].off, idx.chunks[0].sz, N, fr.geom, fr.geom_repr,
-                                      fr.source_kind, idx.qstep, idx.is_lossy, idx.order_free, cols_out, err);
+            bool ok = idx.gpu_profile
+                ? unpack_chunk<2>(data + idx.chunks[0].off, idx.chunks[0].sz, N, fr.geom, fr.geom_repr,
+                                  fr.source_kind, idx.qstep, idx.is_lossy, idx.order_free, cols_out, err)
+                : (idx.fast_profile
+                    ? unpack_chunk<1>(data + idx.chunks[0].off, idx.chunks[0].sz, N, fr.geom, fr.geom_repr,
+                                      fr.source_kind, idx.qstep, idx.is_lossy, idx.order_free, cols_out, err)
+                    : unpack_chunk<0>(data + idx.chunks[0].off, idx.chunks[0].sz, N, fr.geom, fr.geom_repr,
+                                      fr.source_kind, idx.qstep, idx.is_lossy, idx.order_free, cols_out, err));
             if (!ok) return false;
             for (auto& kv : cols_out) {
                 pcc::Col c; c.from(kv.second);
@@ -1426,13 +1475,17 @@ public:
                 size_t ci = next_c.fetch_add(1);
                 if (ci >= num_chunks) break;
                 std::string lerr;
-                bool ok = idx.fast_profile
-                    ? unpack_chunk<true>(data + idx.chunks[ci].off, idx.chunks[ci].sz, idx.chunks[ci].cnt,
-                                         fr.geom, fr.geom_repr, fr.source_kind, idx.qstep,
-                                         idx.is_lossy, idx.order_free, chunk_cols[ci], lerr)
-                    : unpack_chunk<false>(data + idx.chunks[ci].off, idx.chunks[ci].sz, idx.chunks[ci].cnt,
+                bool ok = idx.gpu_profile
+                    ? unpack_chunk<2>(data + idx.chunks[ci].off, idx.chunks[ci].sz, idx.chunks[ci].cnt,
+                                      fr.geom, fr.geom_repr, fr.source_kind, idx.qstep,
+                                      idx.is_lossy, idx.order_free, chunk_cols[ci], lerr)
+                    : (idx.fast_profile
+                        ? unpack_chunk<1>(data + idx.chunks[ci].off, idx.chunks[ci].sz, idx.chunks[ci].cnt,
                                           fr.geom, fr.geom_repr, fr.source_kind, idx.qstep,
-                                          idx.is_lossy, idx.order_free, chunk_cols[ci], lerr);
+                                          idx.is_lossy, idx.order_free, chunk_cols[ci], lerr)
+                        : unpack_chunk<0>(data + idx.chunks[ci].off, idx.chunks[ci].sz, idx.chunks[ci].cnt,
+                                          fr.geom, fr.geom_repr, fr.source_kind, idx.qstep,
+                                          idx.is_lossy, idx.order_free, chunk_cols[ci], lerr));
                 if (!ok) {
                     any_fail.store(true);
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -1487,13 +1540,15 @@ private:
                ((uint64_t)(z1 - z0) <= 0xFFFFFFFFull);
     }
 
-    template <bool FAST>
+    template <int PROF>
     static std::vector<uint8_t> pack_chunk(const pcc::Frame& fr, size_t beg, size_t end,
                                            const int64_t qstep[3], bool is_lossy, bool order_free,
                                            size_t& out_geom_bytes, size_t& out_attr_bytes,
                                            double& out_max_err2, double& out_sum_err2,
                                            int64_t out_min_xyz[3], int64_t out_max_xyz[3],
                                            std::vector<std::pair<std::string, size_t>>* breakdown) {
+        constexpr bool FAST = (PROF == 1);
+        constexpr bool GPU  = (PROF == 2);
         const size_t n = end - beg;
         ByteWriter body;
         out_geom_bytes = 0; out_attr_bytes = 0;
@@ -1596,6 +1651,63 @@ private:
                 }
                 if (!is_meta) decoded_cont.push_back({nm, vec.data()});
             };
+
+            if constexpr (GPU) {
+                bool is_byte_col = (raw_w == 1) && (nm == "classification" || nm == "bit_fields" ||
+                    nm == "user_data" || nm == "scan_dir" || nm == "edge" || nm == "scanner_channel" ||
+                    nm == "class_flags" || nm == "point_source_id");
+                if (is_byte_col) {
+                    std::vector<uint8_t> vb(n);
+                    for (size_t i = 0; i < n; ++i) vb[i] = (uint8_t)(vec[i] - raw_mn);
+                    auto enc = pcc3_gpu::t2_byte8_encode_auto(vb.data(), n);
+                    ByteWriter gw;
+                    gw.i64(raw_mn);
+                    write_t2_encoded(gw, enc);
+                    if (gw.buf.size() < raw_limit) {
+                        body.u8(CM_GPU_BYTE8);
+                        body.bytes(gw.buf);
+                    } else {
+                        body.u8(CM_RAW_W);
+                        write_raw_w(body, vec.data(), n, raw_mn, raw_w);
+                    }
+                } else {
+                    uint8_t pmode = 1u;
+                    const uint8_t* col_aux = nullptr;
+                    if (nm == "gps_time") {
+                        pmode = 3u;
+                        col_aux = ret_num.empty() ? nullptr : ret_num.data();
+                    } else if (ref_idx < 0 && nm == "intensity" && !class_id.empty()) {
+                        pmode = 4u;
+                        col_aux = class_id.data();
+                    }
+                    std::vector<int64_t> diff_v;
+                    const int64_t* src_ptr = vec.data();
+                    if (ref_idx >= 0) {
+                        diff_v.resize(n);
+                        const int64_t* rv = decoded_cont[(size_t)ref_idx].second;
+                        for (size_t i = 0; i < n; ++i) diff_v[i] = vec[i] - rv[i];
+                        src_ptr = diff_v.data();
+                    }
+                    auto enc = pcc3_gpu::t2_col_encode_auto(src_ptr, n, pmode, col_aux);
+                    ByteWriter gw;
+                    gw.u8(pmode);
+                    gw.u8(ref_idx >= 0 ? 1u : 0u);
+                    if (ref_idx >= 0) gw.u16((uint16_t)ref_idx);
+                    write_t2_encoded(gw, enc);
+                    if (gw.buf.size() < raw_limit) {
+                        body.u8(CM_GPU_COL);
+                        body.bytes(gw.buf);
+                    } else {
+                        body.u8(CM_RAW_W);
+                        write_raw_w(body, vec.data(), n, raw_mn, raw_w);
+                    }
+                }
+                register_meta();
+                size_t sz = body.buf.size() - before;
+                out_attr_bytes += sz;
+                if (breakdown) breakdown->push_back({nm + "(gpu)", sz});
+                return;
+            }
 
             if (nm == "gps_time") {
                 // Candidate A: standard PLL / 2-level Near-MTF
@@ -1860,6 +1972,22 @@ private:
                 }
             }
 
+            if constexpr (GPU) {
+                pcc3_gpu::T2GeomAux gaux;
+                if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
+                gaux.gps_time = gps_ptr;
+                bool is_orig = (fr.source_kind == "kitti") || detect_origin_lidar(eX, eY, eZ, n);
+                gaux.is_orig = is_orig ? 1u : 0u;
+                auto enc = pcc3_gpu::t2_geom_encode_auto(eX, eY, eZ, n, gaux);
+                ByteWriter gw;
+                gw.u8(is_orig ? 1u : 0u);
+                write_t2_encoded(gw, enc);
+                body.bytes(gw.buf);
+                out_geom_bytes = gw.buf.size() + 7;
+                if (breakdown) breakdown->push_back({"GEOM(GPU-rANS)", gw.buf.size()});
+                return;
+            }
+
             GeomAux gaux;
             if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
             gaux.gps_time = gps_ptr;
@@ -1912,6 +2040,33 @@ private:
             const auto& vG = get_slice_raw("green");
             const auto& vB = get_slice_raw("blue");
             size_t before = body.buf.size();
+            if constexpr (GPU) {
+                std::vector<int64_t> chY(n), chCo(n), chCg(n);
+                for (size_t i = 0; i < n; ++i) {
+                    int64_t r = vR[i], g = vG[i], b = vB[i];
+                    int64_t co = r - b, t = b + (co >> 1), cg = g - t, y = t + (cg >> 1);
+                    chY[i] = y; chCo[i] = co; chCg[i] = cg;
+                }
+                auto sY  = pcc3_gpu::t2_col_encode_auto(chY.data(),  n, 1, nullptr);
+                auto sCo = pcc3_gpu::t2_col_encode_auto(chCo.data(), n, 1, nullptr);
+                auto sCg = pcc3_gpu::t2_col_encode_auto(chCg.data(), n, 1, nullptr);
+                ByteWriter gw;
+                write_t2_encoded(gw, sY);
+                write_t2_encoded(gw, sCo);
+                write_t2_encoded(gw, sCg);
+                body.str("RGB");
+                body.u8(CM_GPU_RGB);
+                body.bytes(gw.buf);
+                col_data["__luma_Y__"] = std::move(chY);
+                decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
+                decoded_cont.push_back({"red", vR.data()});
+                decoded_cont.push_back({"green", vG.data()});
+                decoded_cont.push_back({"blue", vB.data()});
+                ++s3_cnt;
+                size_t sz = body.buf.size() - before;
+                out_attr_bytes += sz;
+                if (breakdown) breakdown->push_back({"RGB(GPU-YCoCg)", sz});
+            } else {
             bool rgb_sp = !FAST && (X_ptr != nullptr) &&
                           probe_spatial_helpful(vG.data(), nullptr, X_ptr, Y_ptr, Z_ptr, n, sx, sy);
             body.str("RGB");
@@ -1936,6 +2091,7 @@ private:
             size_t sz = body.buf.size() - before;
             out_attr_bytes += sz;
             if (breakdown) breakdown->push_back({"RGB(YCoCg-R)", sz});
+            }
         }
 
         for (const auto& sp : fr.schema) {
@@ -1948,13 +2104,15 @@ private:
         return body.buf;
     }
 
-    template <bool FAST>
+    template <int PROF>
     static bool unpack_chunk(const uint8_t* data, size_t len, size_t n,
                              const std::string geom[3], const std::string& geom_repr,
                              const std::string& source_kind,
                              const int64_t qstep[3], bool is_lossy, bool order_free,
                              std::unordered_map<std::string, std::vector<int64_t>>& col_vecs,
                              std::string& err) {
+        constexpr bool FAST = (PROF == 1);
+        constexpr bool GPU  = (PROF == 2);
         ByteReader rd(data, len);
         const bool use_f32_ord = (geom_repr == "f32bits");
         const bool use_f64_ord = (geom_repr == "f64bits");
@@ -2117,6 +2275,72 @@ private:
                 decoded_cont.push_back({"blue", col_vecs["blue"].data()});
                 return true;
             }
+            if (mode == CM_GPU_BYTE8) {
+                auto gb = rd.bytes();
+                if (!rd.ok) return false;
+                ByteReader gr(gb.data(), gb.size());
+                int64_t mn = gr.i64();
+                pcc3_gpu::T2Encoded enc;
+                if (!read_t2_encoded(gr, n, enc)) return false;
+                std::vector<uint8_t> ob;
+                pcc3_gpu::t2_byte8_decode_auto(enc, ob);
+                std::vector<int64_t> vec(n);
+                for (size_t i = 0; i < n; ++i) vec[i] = mn + (int64_t)ob[i];
+                col_vecs[nm] = std::move(vec);
+                register_meta_dec(nm);
+                return true;
+            }
+            if (mode == CM_GPU_COL) {
+                auto gb = rd.bytes();
+                if (!rd.ok) return false;
+                ByteReader gr(gb.data(), gb.size());
+                uint8_t pmode = gr.u8();
+                uint8_t has_ref = gr.u8();
+                int ref_idx = -1;
+                if (has_ref) {
+                    ref_idx = (int)gr.u16();
+                    if (!gr.ok || ref_idx >= (int)decoded_cont.size()) return false;
+                }
+                pcc3_gpu::T2Encoded enc;
+                if (!read_t2_encoded(gr, n, enc)) return false;
+                const uint8_t* col_aux = nullptr;
+                if (pmode == 3u) col_aux = ret_num.empty() ? nullptr : ret_num.data();
+                else if (pmode == 4u) col_aux = class_id.empty() ? nullptr : class_id.data();
+                std::vector<int64_t> vec;
+                pcc3_gpu::t2_col_decode_auto(enc, pmode, col_aux, vec);
+                if (ref_idx >= 0) {
+                    const int64_t* rv = decoded_cont[(size_t)ref_idx].second;
+                    for (size_t i = 0; i < n; ++i) vec[i] += rv[i];
+                }
+                col_vecs[nm] = std::move(vec);
+                register_meta_dec(nm);
+                return true;
+            }
+            if (mode == CM_GPU_RGB) {
+                auto gb = rd.bytes();
+                if (!rd.ok) return false;
+                ByteReader gr(gb.data(), gb.size());
+                pcc3_gpu::T2Encoded sY, sCo, sCg;
+                if (!read_t2_encoded(gr, n, sY) || !read_t2_encoded(gr, n, sCo) || !read_t2_encoded(gr, n, sCg)) return false;
+                std::vector<int64_t> chCo, chCg;
+                pcc3_gpu::t2_col_decode_auto(sY,  1, nullptr, luma_y_keep);
+                pcc3_gpu::t2_col_decode_auto(sCo, 1, nullptr, chCo);
+                pcc3_gpu::t2_col_decode_auto(sCg, 1, nullptr, chCg);
+                std::vector<int64_t> vR(n), vG(n), vB(n);
+                for (size_t i = 0; i < n; ++i) {
+                    int64_t y = luma_y_keep[i], co = chCo[i], cg = chCg[i];
+                    int64_t t = y - (cg >> 1), g = cg + t, b = t - (co >> 1), r = b + co;
+                    vR[i] = r; vG[i] = g; vB[i] = b;
+                }
+                decoded_cont.push_back({"__luma_Y__", luma_y_keep.data()});
+                col_vecs["red"] = std::move(vR);
+                col_vecs["green"] = std::move(vG);
+                col_vecs["blue"] = std::move(vB);
+                decoded_cont.push_back({"red", col_vecs["red"].data()});
+                decoded_cont.push_back({"green", col_vecs["green"].data()});
+                decoded_cont.push_back({"blue", col_vecs["blue"].data()});
+                return true;
+            }
             return false;
         };
 
@@ -2138,6 +2362,16 @@ private:
                     err = "PCC3: octree geom decode failed";
                     return false;
                 }
+            } else if constexpr (GPU) {
+                ByteReader gr(gblob.data(), gblob.size());
+                uint8_t is_orig = gr.u8();
+                pcc3_gpu::T2Encoded enc;
+                if (!read_t2_encoded(gr, n, enc)) { err = "PCC3: truncated gpu geom"; return false; }
+                pcc3_gpu::T2GeomAux gaux;
+                if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }
+                gaux.gps_time = gps_ptr;
+                gaux.is_orig  = is_orig;
+                pcc3_gpu::t2_geom_decode_auto(enc, gaux, dX, dY, dZ);
             } else {
                 GeomAux gaux;
                 if (!ret_num.empty()) { gaux.ret_num = ret_num.data(); gaux.num_ret = num_ret.data(); }

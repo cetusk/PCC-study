@@ -18,7 +18,7 @@ endif()
 # （交互 3 回の最小。data/work/grid/ab_native_x86_v20.log）だったので替えた。
 # 命令セットに依らないことは verify_suite の isa で、native で建てた cpp/build_native と比べて確かめる。
 set(PCC_MARCH "x86-64" CACHE STRING "-march に渡す値")
-add_compile_options(-O3 -march=${PCC_MARCH} -Wall -Wextra -fwrapv -ffp-contract=off)
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=${PCC_MARCH};-Wall;-Wextra;-fwrapv;-ffp-contract=off>")
 
 set(LASZIP_ROOT "$ENV{HOME}/tools/laszip-install" CACHE PATH "LASzip install prefix")
 
@@ -65,3 +65,20 @@ target_link_libraries(pcc3_bench_scale pcc_core)
 
 add_executable(pcc3_bench_full src/pcc3_bench_full.cpp)
 target_link_libraries(pcc3_bench_full pcc_core)
+
+# --- Optional GPU Acceleration (CUDA Tier 1 / Tier 2 / Tier 3) ---
+option(ENABLE_CUDA "Build CUDA GPU acceleration benchmark (Tier 1-3)" OFF)
+if(ENABLE_CUDA)
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  target_sources(pcc3 PRIVATE src/pcc3_gpu_dispatch.cu)
+  target_compile_definitions(pcc3 PRIVATE PCC3_USE_CUDA)
+  target_compile_options(pcc3 PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcompiler=-fwrapv,-ffp-contract=off>")
+  add_executable(pcc3_bench_gpu src/pcc3_bench_gpu.cu)
+  target_include_directories(pcc3_bench_gpu PRIVATE include include/pcc3)
+  target_compile_options(pcc3_bench_gpu PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcompiler=-fwrapv,-ffp-contract=off>")
+  target_link_libraries(pcc3_bench_gpu PRIVATE pcc_core)
+endif()

@@ -1,10 +1,10 @@
 // PCC3 v4 CLI — Bit-Exact Lossless, Order-Free, Bounded-Error & Streaming Point-Cloud Archiver
 // Usage:
-//   pcc3 pack   <in.las|laz|bin|ply> <out.pcc3> [--profile max|fast] [--chunk N] [--threads T]
+//   pcc3 pack   <in.las|laz|bin|ply> <out.pcc3> [--profile max|fast|gpu] [--chunk N] [--threads T]
 //               [--eps M] [--order-free] [--stream] [--max N] [--verify]
 //   pcc3 unpack <in.pcc3> <out.las|laz|bin|ply> [--threads T] [--bbox xmin,ymin,zmin,xmax,ymax,zmax]
 //   pcc3 info   <in.pcc3> [--chunks]
-//   pcc3 verify <in.las|laz|bin|ply> [--max N] [--profile max|fast] [--chunk N] [--threads T]
+//   pcc3 verify <in.las|laz|bin|ply> [--max N] [--profile max|fast|gpu] [--chunk N] [--threads T]
 //               [--eps M] [--order-free] [--stream]
 #include <chrono>
 #include <cmath>
@@ -110,7 +110,12 @@ static bool parse_opts(int argc, char** argv, int start, CliFlags& cf) {
         std::string a = argv[i];
         if (a == "--profile" && i + 1 < argc) {
             std::string v = argv[++i];
+            if (v != "max" && v != "fast" && v != "gpu") {
+                std::fprintf(stderr, "Unknown --profile '%s' (expected max|fast|gpu)\n", v.c_str());
+                std::exit(1);
+            }
             cf.opts.fast_profile = (v == "fast");
+            cf.opts.gpu_profile  = (v == "gpu");
         } else if (a == "--chunk" && i + 1 < argc) {
             cf.opts.chunk_size = (size_t)std::stoull(argv[++i]);
         } else if (a == "--threads" && i + 1 < argc) {
@@ -173,10 +178,10 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "PCC3 v4 — Bit-Exact Lossless, Order-Free, Bounded-Error & Streaming Point-Cloud Archiver\n"
                   << "Usage:\n"
-                  << "  pcc3 pack   <in.las|laz|bin|ply> <out.pcc3> [--profile max|fast] [--chunk N] [--threads T] [--eps M] [--order-free] [--stream] [--max N] [--verify]\n"
+                  << "  pcc3 pack   <in.las|laz|bin|ply> <out.pcc3> [--profile max|fast|gpu] [--chunk N] [--threads T] [--eps M] [--order-free] [--stream] [--max N] [--verify]\n"
                   << "  pcc3 unpack <in.pcc3> <out.las|laz|bin|ply> [--threads T] [--bbox xmin,ymin,zmin,xmax,ymax,zmax]\n"
                   << "  pcc3 info   <in.pcc3> [--chunks]\n"
-                  << "  pcc3 verify <in.las|laz|bin|ply> [--max N] [--profile max|fast] [--chunk N] [--threads T] [--eps M] [--order-free] [--stream]\n";
+                  << "  pcc3 verify <in.las|laz|bin|ply> [--max N] [--profile max|fast|gpu] [--chunk N] [--threads T] [--eps M] [--order-free] [--stream]\n";
         return 1;
     }
     std::string cmd = argv[1];
@@ -200,7 +205,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)idx.n, (unsigned long long)idx.file_bytes, bpp, idx.chunks.size());
         std::printf("  source=%s  geom_repr=%s  profile=%s  order=%s  lossy=%s\n",
                     idx.source_kind.c_str(), idx.geom_repr.c_str(),
-                    idx.fast_profile ? "fast" : "max",
+                    idx.gpu_profile ? "gpu" : (idx.fast_profile ? "fast" : "max"),
                     idx.order_free ? "order-free(Octree-Mix)" : "order-preserving(RCCD)",
                     idx.is_lossy ? "bounded-eps" : "bit-exact");
         if (idx.is_lossy) {
@@ -284,7 +289,7 @@ int main(int argc, char** argv) {
             double bpp = idx.n ? (double)st.total_bytes * 8.0 / (double)idx.n : 0.0;
             std::printf("PCC3 packed(stream) %llu pts -> %zu bytes (%.4f bpp) chunks=%zu profile=%s%s threads=%d enc=%.3fs rss=%.1fMB%s\n",
                         (unsigned long long)idx.n, st.total_bytes, bpp, st.num_chunks,
-                        cf.opts.fast_profile ? "fast" : "max",
+                        cf.opts.gpu_profile ? "gpu" : (cf.opts.fast_profile ? "fast" : "max"),
                         cf.opts.order_free ? "+order-free" : "",
                         cf.opts.threads, t_enc, peak_rss_mb(),
                         cf.do_verify ? " [verified OK]" : "");
@@ -331,7 +336,7 @@ int main(int argc, char** argv) {
         double bpp = fr.n ? (double)blob.size() * 8.0 / (double)fr.n : 0.0;
         std::printf("PCC3 packed %llu pts -> %zu bytes (%.4f bpp) chunks=%zu profile=%s%s threads=%d enc=%.3fs rss=%.1fMB%s\n",
                     (unsigned long long)fr.n, blob.size(), bpp, st.num_chunks,
-                    cf.opts.fast_profile ? "fast" : "max",
+                    cf.opts.gpu_profile ? "gpu" : (cf.opts.fast_profile ? "fast" : "max"),
                     cf.opts.order_free ? "+order-free" : "",
                     cf.opts.threads, t_enc, peak_rss_mb(),
                     cf.do_verify ? " [verified OK]" : "");
@@ -477,14 +482,14 @@ int main(int argc, char** argv) {
             std::printf("VERIFY_LOSSY OK: %s N=%llu eps=%.4fm max_err=%.5fm rms=%.5fm q=(%lld,%lld,%lld) bpp=%.4f bytes=%zu chunks=%zu profile=%s%s threads=%d enc=%.3fs dec=%.3fs rss=%.1fMB det=OK\n",
                         in_path.c_str(), (unsigned long long)fr.n, cf.opts.eps, mmax, st.measured_rms_err,
                         (long long)st.qstep[0], (long long)st.qstep[1], (long long)st.qstep[2],
-                        bpp, blob1.size(), st.num_chunks, cf.opts.fast_profile ? "fast" : "max",
+                        bpp, blob1.size(), st.num_chunks, cf.opts.gpu_profile ? "gpu" : (cf.opts.fast_profile ? "fast" : "max"),
                         cf.opts.order_free ? "+order-free" : "",
                         cf.opts.threads, t_enc, t_dec, peak_rss_mb());
         } else {
             std::printf("VERIFY%s OK: %s N=%llu bpp=%.4f bytes=%zu chunks=%zu profile=%s threads=%d enc=%.3fs dec=%.3fs rss=%.1fMB det=OK\n",
                         cf.opts.order_free ? "_ORDERFREE" : "",
                         in_path.c_str(), (unsigned long long)fr.n, bpp, blob1.size(), st.num_chunks,
-                        cf.opts.fast_profile ? "fast" : "max",
+                        cf.opts.gpu_profile ? "gpu" : (cf.opts.fast_profile ? "fast" : "max"),
                         cf.opts.threads, t_enc, t_dec, peak_rss_mb());
         }
         return 0;
