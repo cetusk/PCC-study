@@ -417,6 +417,11 @@ inline T2Encoded t2_byte8_encode_auto(const uint8_t* syms, size_t n) {
 #ifdef PCC3_USE_CUDA
 bool cuda_sl_gpu_decode(const uint8_t* data, size_t len, size_t n,
                         std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout);
+std::vector<uint8_t> cuda_oct_gpu_encode(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
+                                         std::vector<uint32_t>* out_perm = nullptr);
+std::vector<uint8_t> cuda_rgb_lod_gpu_encode(const int64_t* X, const int64_t* Y, const int64_t* Z,
+                                             const int64_t* R, const int64_t* G, const int64_t* B,
+                                             std::vector<int64_t>& outY, size_t n);
 bool cuda_oct_gpu_decode(const uint8_t* data, size_t len,
                          std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout);
 bool cuda_rgb_lod_gpu_decode(const uint8_t* data, size_t len,

@@ -83,6 +83,17 @@ bool cuda_sl_gpu_decode(const uint8_t* data, size_t len, size_t n,
     return pcc4_sl_cuda_decode_impl(data, len, n, Xout, Yout, Zout);
 }
 
+std::vector<uint8_t> cuda_oct_gpu_encode(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
+                                         std::vector<uint32_t>* out_perm) {
+    return pcc4_gpu::pcc4_oct_cuda_encode_impl(X, Y, Z, n, out_perm);
+}
+
+std::vector<uint8_t> cuda_rgb_lod_gpu_encode(const int64_t* X, const int64_t* Y, const int64_t* Z,
+                                             const int64_t* R, const int64_t* G, const int64_t* B,
+                                             std::vector<int64_t>& outY, size_t n) {
+    return pcc4_gpu::pcc4_rgb_lod_cuda_encode_impl(X, Y, Z, R, G, B, outY, n);
+}
+
 bool cuda_oct_gpu_decode(const uint8_t* data, size_t len,
                          std::vector<int64_t>& Xout, std::vector<int64_t>& Yout, std::vector<int64_t>& Zout) {
     return pcc4_gpu::pcc4_oct_cuda_decode_impl(data, len, Xout, Yout, Zout);
