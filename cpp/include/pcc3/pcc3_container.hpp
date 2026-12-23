@@ -29,6 +29,8 @@
 #include "pcc3/geom_sensor_lattice.hpp"
 #include "pcc3/geom_octree_pcc4.hpp"
 #include "pcc3/attr_lod_pcc4.hpp"
+#include "pcc3/gpu_octree_pcc4.hpp"
+#include "pcc3/gpu_attr_lod_pcc4.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -205,7 +207,8 @@ enum ColMode : uint8_t {
     CM_RGB_LOD_P4 = 8,
     CM_GPU_COL   = 21,
     CM_GPU_BYTE8 = 22,
-    CM_GPU_RGB   = 23,
+    CM_GPU_RGB     = 23,
+    CM_GPU_RGB_LOD = 24,
 };
 
 inline void write_t2_encoded(ByteWriter& bw, const pcc3_gpu::T2Encoded& enc) {
@@ -1976,7 +1979,18 @@ private:
                 body.u8(use_oct ? 1u : 0u);
                 if (use_oct) {
                     std::vector<uint8_t> gblob;
-                    if constexpr (!FAST && !GPU) {
+                    if constexpr (GPU) {
+                        if (pcc4_gpu::OctGpuPcc4::fits_u21_after_gcd(eX, eY, eZ, n)) {
+                            auto raw_oct = pcc4_gpu::OctGpuPcc4::encode(eX, eY, eZ, n, &perm);
+                            gblob.reserve(4 + raw_oct.size());
+                            gblob.push_back('O'); gblob.push_back('G'); gblob.push_back('4'); gblob.push_back(1u);
+                            gblob.insert(gblob.end(), raw_oct.begin(), raw_oct.end());
+                            if (breakdown) breakdown->push_back({"GEOM(PCC4-OctGPU)", gblob.size()});
+                        } else {
+                            gblob = OctreeMixCodec::encode_set(eX, eY, eZ, n, &perm);
+                            if (breakdown) breakdown->push_back({"GEOM(Octree-Mix)", gblob.size()});
+                        }
+                    } else if constexpr (!FAST) {
                         auto raw_oct = pcc4::OctreeCheckerboardV6::encode_set(eX, eY, eZ, n, &perm);
                         gblob.reserve(4 + raw_oct.size());
                         gblob.push_back('O'); gblob.push_back('C'); gblob.push_back('4'); gblob.push_back(1u);
@@ -2096,31 +2110,51 @@ private:
             const auto& vB = get_slice_raw("blue");
             size_t before = body.buf.size();
             if constexpr (GPU) {
-                std::vector<int64_t> chY(n), chCo(n), chCg(n);
-                for (size_t i = 0; i < n; ++i) {
-                    int64_t r = vR[i], g = vG[i], b = vB[i];
-                    int64_t co = r - b, t = b + (co >> 1), cg = g - t, y = t + (cg >> 1);
-                    chY[i] = y; chCo[i] = co; chCg[i] = cg;
+                if (order_free && X_ptr != nullptr && n >= 256 &&
+                    pcc4_gpu::RgbLodGpuPcc4::is_u8_rgb(vR.data(), vG.data(), vB.data(), n) &&
+                    pcc4_gpu::RgbLodGpuPcc4::fits_u21(X_ptr, Y_ptr, Z_ptr, n)) {
+                    std::vector<int64_t> chY;
+                    auto rblob = pcc4_gpu::RgbLodGpuPcc4::encode(
+                        X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), chY, n);
+                    body.str("RGB");
+                    body.u8(CM_GPU_RGB_LOD);
+                    body.bytes(rblob);
+                    col_data["__luma_Y__"] = std::move(chY);
+                    decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
+                    decoded_cont.push_back({"red", vR.data()});
+                    decoded_cont.push_back({"green", vG.data()});
+                    decoded_cont.push_back({"blue", vB.data()});
+                    ++s3_cnt;
+                    size_t sz = body.buf.size() - before;
+                    out_attr_bytes += sz;
+                    if (breakdown) breakdown->push_back({"RGB(PCC4-LoD-GPU)", sz});
+                } else {
+                    std::vector<int64_t> chY(n), chCo(n), chCg(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        int64_t r = vR[i], g = vG[i], b = vB[i];
+                        int64_t co = r - b, t = b + (co >> 1), cg = g - t, y = t + (cg >> 1);
+                        chY[i] = y; chCo[i] = co; chCg[i] = cg;
+                    }
+                    auto sY  = pcc3_gpu::t2_col_encode_auto(chY.data(),  n, 1, nullptr);
+                    auto sCo = pcc3_gpu::t2_col_encode_auto(chCo.data(), n, 1, nullptr);
+                    auto sCg = pcc3_gpu::t2_col_encode_auto(chCg.data(), n, 1, nullptr);
+                    ByteWriter gw;
+                    write_t2_encoded(gw, sY);
+                    write_t2_encoded(gw, sCo);
+                    write_t2_encoded(gw, sCg);
+                    body.str("RGB");
+                    body.u8(CM_GPU_RGB);
+                    body.bytes(gw.buf);
+                    col_data["__luma_Y__"] = std::move(chY);
+                    decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
+                    decoded_cont.push_back({"red", vR.data()});
+                    decoded_cont.push_back({"green", vG.data()});
+                    decoded_cont.push_back({"blue", vB.data()});
+                    ++s3_cnt;
+                    size_t sz = body.buf.size() - before;
+                    out_attr_bytes += sz;
+                    if (breakdown) breakdown->push_back({"RGB(GPU-YCoCg)", sz});
                 }
-                auto sY  = pcc3_gpu::t2_col_encode_auto(chY.data(),  n, 1, nullptr);
-                auto sCo = pcc3_gpu::t2_col_encode_auto(chCo.data(), n, 1, nullptr);
-                auto sCg = pcc3_gpu::t2_col_encode_auto(chCg.data(), n, 1, nullptr);
-                ByteWriter gw;
-                write_t2_encoded(gw, sY);
-                write_t2_encoded(gw, sCo);
-                write_t2_encoded(gw, sCg);
-                body.str("RGB");
-                body.u8(CM_GPU_RGB);
-                body.bytes(gw.buf);
-                col_data["__luma_Y__"] = std::move(chY);
-                decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
-                decoded_cont.push_back({"red", vR.data()});
-                decoded_cont.push_back({"green", vG.data()});
-                decoded_cont.push_back({"blue", vB.data()});
-                ++s3_cnt;
-                size_t sz = body.buf.size() - before;
-                out_attr_bytes += sz;
-                if (breakdown) breakdown->push_back({"RGB(GPU-YCoCg)", sz});
             } else {
             bool use_p4_lod = (!FAST && order_free && X_ptr != nullptr && n >= 256 &&
                                pcc4::LodCheckerboardRgbV3::is_u8_rgb(vR.data(), vG.data(), vB.data(), n));
@@ -2422,6 +2456,27 @@ private:
                 register_meta_dec(nm);
                 return true;
             }
+            if (mode == CM_GPU_RGB_LOD) {
+                auto bs = rd.bytes();
+                if (!rd.ok || X_ptr == nullptr) return false;
+                std::vector<int64_t> vR, vG, vB;
+#ifdef PCC3_USE_CUDA
+                bool ok_rgb = pcc3_gpu::cuda_rgb_lod_gpu_decode(
+                    bs.data(), bs.size(), X_ptr, Y_ptr, Z_ptr, n, vR, vG, vB, luma_y_keep);
+#else
+                bool ok_rgb = pcc4_gpu::RgbLodGpuPcc4::decode_cpu(
+                    bs.data(), bs.size(), X_ptr, Y_ptr, Z_ptr, n, vR, vG, vB, luma_y_keep);
+#endif
+                if (!ok_rgb) return false;
+                decoded_cont.push_back({"__luma_Y__", luma_y_keep.data()});
+                col_vecs["red"] = std::move(vR);
+                col_vecs["green"] = std::move(vG);
+                col_vecs["blue"] = std::move(vB);
+                decoded_cont.push_back({"red", col_vecs["red"].data()});
+                decoded_cont.push_back({"green", col_vecs["green"].data()});
+                decoded_cont.push_back({"blue", col_vecs["blue"].data()});
+                return true;
+            }
             if (mode == CM_GPU_RGB) {
                 auto gb = rd.bytes();
                 if (!rd.ok) return false;
@@ -2464,10 +2519,20 @@ private:
 
             std::vector<int64_t> dX, dY, dZ;
             if (use_oct) {
+                bool is_p4_oct_gpu = (gblob.size() >= 4 && gblob[0] == 'O' && gblob[1] == 'G' && gblob[2] == '4' && gblob[3] == 1u);
                 bool is_p4_oct = (gblob.size() >= 4 && gblob[0] == 'O' && gblob[1] == 'C' && gblob[2] == '4' && gblob[3] == 1u);
-                bool ok_oct = is_p4_oct
-                    ? pcc4::OctreeCheckerboardV6::decode_set(gblob.data() + 4, gblob.size() - 4, dX, dY, dZ)
-                    : OctreeMixCodec::decode_set(gblob.data(), gblob.size(), dX, dY, dZ);
+                bool ok_oct = false;
+                if (is_p4_oct_gpu) {
+#ifdef PCC3_USE_CUDA
+                    ok_oct = pcc3_gpu::cuda_oct_gpu_decode(gblob.data() + 4, gblob.size() - 4, dX, dY, dZ);
+#else
+                    ok_oct = pcc4_gpu::OctGpuPcc4::decode_cpu(gblob.data() + 4, gblob.size() - 4, dX, dY, dZ);
+#endif
+                } else if (is_p4_oct) {
+                    ok_oct = pcc4::OctreeCheckerboardV6::decode_set(gblob.data() + 4, gblob.size() - 4, dX, dY, dZ);
+                } else {
+                    ok_oct = OctreeMixCodec::decode_set(gblob.data(), gblob.size(), dX, dY, dZ);
+                }
                 if (!ok_oct || dX.size() != n) {
                     err = "PCC3: octree geom decode failed";
                     return false;

@@ -59,6 +59,7 @@
 - **地上型 TLS（Würzburg RIEGL VZ-400 `lecturehall`, 200 万点）**: 2 変数因果平面 RLS により単一チャンク **`42.619 bpp`**（ピーク RAM 200 MB）、8 チャンク並列 (`250k`, 8t) でも **`45.516 bpp`**（復号 `2.31s`）。
 - **RGB＋強度付き公開 LiDAR（Zenodo）**: `flexigrobots_l1.laz`（2M 点・RGB+Int）**`57.448 bpp`**（LAZ 比 `−6.51%`）、`tava.laz`（2M 点・RGB+Int+NIR）**`79.408 bpp`**（LAZ 比 `−7.09%`）。
 - **順序破棄モード（`--order-free`, PCC4 Track B: `OctreeCheckerboardV6`＋`LodCheckerboardRgbV3`）**: 48 通り $O_h$ 対称 Steerable オンライン 3D 疎畳み込み＋8 フェーズ市松八分木（`geom_octree_pcc4.hpp`）と 3-Wave ハイブリッド LoD 市松 RGB 符号器（`attr_lod_pcc4.hpp`）により、**外部学習重みゼロ・GPU 不要・復号 `libm` ゼロ**のまま公式 MPEG G-PCC (`tmc13 v23.0-rc2` CTC Lossless) を **7/7 全データセットで撃破**：8iVFB v2 4 雲平均 **幾何 `0.6367 bpp`（G-PCC 比 `−15.80%`、CVPR'22 `SparsePCGC` 超え・CVPR'25 `RENO` 並び）／合計 `8.3360 bpp`（G-PCC 比 `−9.33%`・旧 PCC3 比 `−24.43%`）**、Owlii 11-bit `dancer`（2.59M 点）**幾何 `−22.62%`・RGB `−11.51%`・合計 `−12.36%`**、`ScanNet` 合計 **`−13.08%`**、`SensatUrban` 合計 **`−8.81%`**（詳細: [docs/pcc4_orderfree_lod.md](docs/pcc4_orderfree_lod.md)）。`posidonia.laz` でも順序保存 `78.78 bpp` → **`62.64 bpp`（`−20.5%`）**、`--profile fast` で従来の高速 `Octree-Mix` も利用可能。
+- **GPU 並列順序破棄モード（`--order-free --profile gpu`, PCC4 Track C: `OctGPU`＋`RgbLodGPU`）**: 8 フェーズ市松八分木＋厳密 $S_3$ 20 クラス×`24×__dp4a` 純整数疎畳み込み＋永続 256 ストリーム 11-bit rANS（`gpu_octree_pcc4.hpp`）と、ハッシュレス Morton 二分探索マルチスケール LoD＋5-Wave 市松＋`CfL-3D` RGB（`gpu_attr_lod_pcc4.hpp`）を CUDA `sm_75+`（`gpu_pcc4_cuda.cuh`）で実装。**外部学習重みゼロ・純整数決定性（CPU↔CUDA `.pcc3` SHA-256 完全一致）・100% GPU 並列**のまま公式 MPEG G-PCC `tmc13 v23.0-rc2` CTC（`PredT`）を **6/7 データセットで撃破**：8iVFB v2 4 雲平均 **`9.0081 bpp`**（G-PCC `PredT` 比 **`−2.02%`** / `RAHT` 比 **`−7.87%`** / 旧 PCC3 比 **`−18.34%`**、Tesla T4 幾何＋RGB 合計復号 **`80.5 ms` / `11.0 M pts/s`**）、Owlii 11-bit `dancer`（2.59M 点）**`7.9051 bpp`**（G-PCC 比 **`−5.66%`**、幾何 `−8.21%`・RGB `−5.45%`、T4 合計復号 **`203.7 ms` / `12.7 M pts/s`**、全 7 データセット `CPU == GPU EXACT`、詳細: [docs/pcc4_gpu_orderfree.md](docs/pcc4_gpu_orderfree.md)）。
 
 ---
 
@@ -149,6 +150,7 @@ python3 python/verify_pcc3_suite.py
 | **Tier 1** | 既存 `v4 fast` のチャンク並列 CUDA 移植 | 18.273–18.458 | 1.12–2.21 M/s *(ワープ発散壁)* | — | — |
 | **Tier 2** | 物理因果 DAG 予測＋**128-Lane 11-bit Warp rANS** | **20.014** (`cpu==gpu=EXACT`) | **99.0 M/s** (20.2 ms) / 54.8 M/s | **1.22 s** (40.3 M/s) / 2.69 s (`−20.2%` vs LAZ) | **104 Hz** (幾何) / **97 Hz** (全列) |
 | **Tier 3** | **GPU 並列 Order-Free 八分木** (`MW-PNC` + `GPU-IDCM`) | 26.201 *(autzen: **20.564**)* | **214.3 M/s** (9.3 ms) / 82.6 M/s | **0.31 s** (**158.8 M/s**, 幾何) | **184 Hz** (5.44 ms/f) |
+| **PCC4 Track C** | **GPU 並列 Order-Free 幾何＋RGB** (`OctGPU` `24×__dp4a` + `RgbLodGPU` 256-st rANS) | **0.58–0.86** *(8i/Owlii 幾何)* / **6.83–11.86** *(計)* | **21–26 M/s** (幾何) / **19–25 M/s** (RGB) / **10–13 M/s** (計) | 8iVFB **`80.5 ms`** (`−2.0%` vs G-PCC) / Owlii **`203.7 ms`** (`−5.7%` vs G-PCC) | CPU↔CUDA SHA-256 完全一致 |
 
 ```bash
 # CUDA ビルド（CUDA Toolkit 11.5+ / CUB 同梱環境: pcc3 CLI と pcc3_bench_gpu を同時ビルド）
@@ -168,7 +170,7 @@ cpp/
   src/           CLI (`pcc3`, 対照用 `pccnorm`)・ベンチマーク実装
   tests/fixtures/  回帰試験用データ
 paper/           論文 5 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf・pcc3_gpu.pdf）
-docs/            PCC3 v4 詳細検証記録（pcc3_theory_and_results.md）・GPU 実測（pcc3_gpu_acceleration.md）
+docs/            詳細検証記録（pcc3_theory_and_results.md・pcc3_gpu_acceleration.md・pcc4_sensor_lattice.md・pcc4_orderfree_lod.md・pcc4_gpu_orderfree.md）
 python/          自動検証スイート（verify_pcc3_suite.py）およびベンチマークスクリプト
 scripts/         環境構築（setup.sh）
 data/            サンプルデータ（git 管理外）
