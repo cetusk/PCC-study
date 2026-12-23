@@ -164,6 +164,99 @@ private:
     size_t mask_ = 0; std::vector<uint64_t> keys_; std::vector<int32_t> vals_;
 };
 
+
+// Pure-integer 4D Temporal Reference Pyramid for OctreeCheckerboardV6 (ZERO floats, ZERO libm!)
+// Handles arbitrary non-cubic (bx, by, bz) bounding boxes (e.g. LiDAR bx=11, by=11, bz=7).
+struct Oct4DRefPyramid {
+    struct LevelRef {
+        std::vector<uint64_t> keys; // sorted 63-bit Morton parent keys at level d
+        std::vector<uint8_t>  occ;  // 8-bit child occupancy mask
+        static inline uint64_t morton3(uint32_t x, uint32_t y, uint32_t z) {
+            auto sp = [](uint32_t v) -> uint64_t {
+                uint64_t a = v & 0x1FFFFFull;
+                a = (a | (a << 32)) & 0x1f00000000ffffull;
+                a = (a | (a << 16)) & 0x1f0000ff0000ffull;
+                a = (a | (a <<  8)) & 0x100f00f00f00f00full;
+                a = (a | (a <<  4)) & 0x10c30c30c30c30c3ull;
+                a = (a | (a <<  2)) & 0x1249249249249249ull;
+                return a;
+            };
+            return (sp(x) << 2) | (sp(y) << 1) | sp(z);
+        }
+        inline uint8_t find_occ(uint32_t x, uint32_t y, uint32_t z) const {
+            if (keys.empty()) return 0u;
+            uint64_t k = morton3(x, y, z);
+            size_t lo = 0, hi = keys.size();
+            while (lo < hi) {
+                size_t mid = (lo + hi) >> 1;
+                if (keys[mid] < k) lo = mid + 1; else hi = mid;
+            }
+            return (lo < keys.size() && keys[lo] == k) ? occ[lo] : 0u;
+        }
+    };
+    std::vector<LevelRef> levels;
+
+    static Oct4DRefPyramid build_from_warped(
+        const int64_t* pX, const int64_t* pY, const int64_t* pZ, size_t np,
+        const int32_t R_q16[9], const int32_t t_mm[3],
+        int64_t xmin, int64_t ymin, int64_t zmin,
+        uint64_t gx, uint64_t gy, uint64_t gz,
+        int bx, int by, int bz)
+    {
+        Oct4DRefPyramid P;
+        int max_b = std::max({bx, by, bz});
+        if (max_b <= 0 || np == 0) return P;
+        P.levels.resize((size_t)max_b);
+        uint64_t limx = (bx > 0) ? (1ull << bx) : 1ull;
+        uint64_t limy = (by > 0) ? (1ull << by) : 1ull;
+        uint64_t limz = (bz > 0) ? (1ull << bz) : 1ull;
+
+        struct U3 { uint32_t x, y, z; };
+        std::vector<U3> pts;
+        pts.reserve(np);
+        for (size_t i = 0; i < np; ++i) {
+            int64_t x = pX[i], y = pY[i], z = pZ[i];
+            int64_t wx = (((int64_t)R_q16[0]*x + (int64_t)R_q16[1]*y + (int64_t)R_q16[2]*z + 32768LL) >> 16) + t_mm[0];
+            int64_t wy = (((int64_t)R_q16[3]*x + (int64_t)R_q16[4]*y + (int64_t)R_q16[5]*z + 32768LL) >> 16) + t_mm[1];
+            int64_t wz = (((int64_t)R_q16[6]*x + (int64_t)R_q16[7]*y + (int64_t)R_q16[8]*z + 32768LL) >> 16) + t_mm[2];
+            int64_t dx = wx - xmin, dy = wy - ymin, dz = wz - zmin;
+            if (dx < 0 || dy < 0 || dz < 0) continue;
+            uint64_t ux = ((uint64_t)dx + (gx >> 1)) / gx;
+            uint64_t uy = ((uint64_t)dy + (gy >> 1)) / gy;
+            uint64_t uz = ((uint64_t)dz + (gz >> 1)) / gz;
+            if (ux >= limx || uy >= limy || uz >= limz) continue;
+            pts.push_back({(uint32_t)ux, (uint32_t)uy, (uint32_t)uz});
+        }
+        std::vector<std::pair<uint64_t, uint8_t>> tmp;
+        tmp.reserve(pts.size());
+        for (int d = 0; d < max_b; ++d) {
+            tmp.clear();
+            for (const auto& p : pts) {
+                uint32_t px = (d + 1 < bx) ? (p.x >> (d + 1)) : 0u;
+                uint32_t py = (d + 1 < by) ? (p.y >> (d + 1)) : 0u;
+                uint32_t pz = (d + 1 < bz) ? (p.z >> (d + 1)) : 0u;
+                uint8_t ox = (d < bx) ? (uint8_t)((p.x >> d) & 1u) : 0u;
+                uint8_t oy = (d < by) ? (uint8_t)((p.y >> d) & 1u) : 0u;
+                uint8_t oz = (d < bz) ? (uint8_t)((p.z >> d) & 1u) : 0u;
+                uint8_t o = (uint8_t)((ox << 2) | (oy << 1) | oz);
+                tmp.push_back({LevelRef::morton3(px, py, pz), (uint8_t)(1u << o)});
+            }
+            std::sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            auto& L = P.levels[(size_t)d];
+            L.keys.reserve(tmp.size());
+            L.occ.reserve(tmp.size());
+            for (size_t i = 0; i < tmp.size(); ) {
+                uint64_t pk = tmp[i].first;
+                uint8_t mask = 0;
+                while (i < tmp.size() && tmp[i].first == pk) { mask |= tmp[i].second; ++i; }
+                L.keys.push_back(pk);
+                L.occ.push_back(mask);
+            }
+        }
+        return P;
+    }
+};
+
 class OctreeCheckerboardV6 {
 public:
     static constexpr uint8_t MAGIC = 0xC9;
@@ -313,19 +406,27 @@ public:
     };
     static const Tables& tables() { static const Tables t; return t; }
 
-    struct PhaseBuf {
+    template <bool USE_4D = false>
+    struct PhaseBufT {
         static constexpr int NF = 180;
+        static constexpr int NF_T = 32;
+        static constexpr int NMIX = USE_4D ? 14 : 11;
         OctAdaConv3D<NF> conv_oh[10];
         OctAdaConv3D<NF> conv_ori[8];
-        OctKtTable t0, t1, t2, t3, t4, t5, t6, t_oh, t_oh2;
-        OctCleanMixer<11> mix;
+        OctAdaConv3D<NF_T> conv_t;
+        OctKtTable t0, t1, t2, t3, t4, t5, t6, t_oh, t_oh2, t_tmp0, t_tmp1;
+        OctCleanMixer<NMIX> mix;
         SseTable sse;
 
-        PhaseBuf()
+        PhaseBufT()
             : t0(65536), t1(65536), t2(32768), t3(16384), t4(16384), t5(4096), t6(512),
-              t_oh(16384), t_oh2(4096), mix(64), sse(64) {}
+              t_oh(16384), t_oh2(4096), t_tmp0(USE_4D ? 4096 : 1), t_tmp1(USE_4D ? 8192 : 1),
+              mix(64), sse(64) {}
 
-        void reset_level() { t_oh2.reset(4096); }
+        void reset_level() {
+            t_oh2.reset(4096);
+            if constexpr (USE_4D) { t_tmp0.reset(4096); t_tmp1.reset(8192); conv_t.reset(); }
+        }
 
         void reset_phase(int ph, size_t M) {
             if (ph == 0 || ph == 4) {
@@ -339,13 +440,18 @@ public:
             t_oh.reset(16384);
             if (ph == 0 || ph == 4) t_oh2.reset(4096);
             else t_oh2.soft_decay(2);
+            if constexpr (USE_4D) {
+                if (ph == 0 || ph == 4) { conv_t.reset(); t_tmp0.reset(4096); t_tmp1.reset(8192); }
+                else { conv_t.soft_warm(512); t_tmp0.soft_decay(2); t_tmp1.soft_decay(2); }
+            }
             int n_mc = (M >= 8192) ? 64 : ((M >= 1024) ? 16 : 4);
             mix.reset(n_mc);
             sse = SseTable(n_mc);
         }
     };
+    using PhaseBuf = PhaseBufT<false>;
 
-    template <typename Coder, bool IS_ENC>
+    template <typename Coder, bool IS_ENC, bool USE_4D = false>
     static void process_level(Coder& rc, int d,
                               const std::vector<uint32_t>& nx,
                               const std::vector<uint32_t>& ny,
@@ -361,9 +467,10 @@ public:
                               std::vector<uint32_t>& idcm_out_y,
                               std::vector<uint32_t>& idcm_out_z,
                               int bx, int by, int bz,
-                              PhaseBuf& buf,
+                              PhaseBufT<USE_4D>& buf,
                               BitEst idcm_flag[32],
-                              BitEst idcm_bit[3][16]) {
+                              BitEst idcm_bit[3][16],
+                              const Oct4DRefPyramid* ref4d = nullptr) {
         const size_t M = nx.size();
         dec_occ.assign(M, 0);
         was_idcm.assign(M, 0);
@@ -459,6 +566,31 @@ public:
         const auto& T = tables();
         const auto& OH = T.oh;
         const int n_mc = (M >= 8192) ? 64 : ((M >= 1024) ? 16 : 4);
+        std::vector<uint8_t> r_self;
+        std::vector<std::array<uint8_t, 6>> r_nb6;
+        bool has_ref_lvl = false;
+        if constexpr (USE_4D) {
+            if (ref4d && d >= 0 && (size_t)d < ref4d->levels.size() && !ref4d->levels[(size_t)d].keys.empty()) {
+                has_ref_lvl = true;
+                const auto& RL = ref4d->levels[(size_t)d];
+                r_self.resize(M, 0u);
+                r_nb6.resize(M);
+                static constexpr int8_t F6[6][3] = {{-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1}};
+                for (size_t i = 0; i < M; ++i) {
+                    uint32_t x = nx[i], y = ny[i], z = nz[i];
+                    r_self[i] = RL.find_occ(x, y, z);
+                    for (int k = 0; k < 6; ++k) {
+                        int32_t qx = (int32_t)x + F6[k][0];
+                        int32_t qy = (int32_t)y + F6[k][1];
+                        int32_t qz = (int32_t)z + F6[k][2];
+                        r_nb6[i][k] = (qx >= 0 && qy >= 0 && qz >= 0) ? RL.find_occ((uint32_t)qx, (uint32_t)qy, (uint32_t)qz) : 0u;
+                    }
+                }
+            }
+        }
+        (void)ref4d; (void)has_ref_lvl;
+
+        uint8_t coded_mask = 0u;
         buf.reset_level();
 
         for (int pi = 0; pi < n_act_ph; ++pi) {
@@ -700,13 +832,77 @@ public:
                 buf.conv_oh[cid].predict(feat_oh, cst_oh, cp_oh);
                 buf.conv_ori[r_ori].predict(feat, cst_ori, cp_ori);
 
+                size_t kt0 = 0, kt1 = 0;
+                int8_t feat_t[PhaseBufT<USE_4D>::NF_T]{};
+                int16_t cst_t = 0; uint32_t cp_t = 2048;
+                if constexpr (USE_4D) {
+                    if (has_ref_lvl) {
+                        uint8_t rs = r_self[i];
+                        uint8_t t_self = (rs >> o) & 1u;
+                        int ox = (o >> 2) & 1, oy = (o >> 1) & 1, oz = o & 1;
+                        uint8_t tf_raw[6];
+                        tf_raw[0] = ox ? ((rs >> (o ^ 4)) & 1u) : ((r_nb6[i][0] >> (o ^ 4)) & 1u);
+                        tf_raw[1] = ox ? ((r_nb6[i][1] >> (o ^ 4)) & 1u) : ((rs >> (o ^ 4)) & 1u);
+                        tf_raw[2] = oy ? ((rs >> (o ^ 2)) & 1u) : ((r_nb6[i][2] >> (o ^ 2)) & 1u);
+                        tf_raw[3] = oy ? ((r_nb6[i][3] >> (o ^ 2)) & 1u) : ((rs >> (o ^ 2)) & 1u);
+                        tf_raw[4] = oz ? ((rs >> (o ^ 1)) & 1u) : ((r_nb6[i][4] >> (o ^ 1)) & 1u);
+                        tf_raw[5] = oz ? ((r_nb6[i][5] >> (o ^ 1)) & 1u) : ((rs >> (o ^ 1)) & 1u);
+                        uint32_t tf6 = 0; int tf_cnt = 0;
+                        uint8_t tf_can[6] = {
+                            ox ? tf_raw[0] : tf_raw[1], ox ? tf_raw[1] : tf_raw[0],
+                            oy ? tf_raw[2] : tf_raw[3], oy ? tf_raw[3] : tf_raw[2],
+                            oz ? tf_raw[4] : tf_raw[5], oz ? tf_raw[5] : tf_raw[4]
+                        };
+                        for (int k = 0; k < 6; ++k) { if (tf_can[k]) { tf6 |= (1u << k); ++tf_cnt; } }
+                        int t_pop = __builtin_popcount((unsigned)rs);
+                        int t_pop_b = (t_pop > 3) ? 3 : t_pop;
+                        int t_ag = 0;
+                        if (rs == 0 && tf_cnt == 0) t_ag = 0;
+                        else if (coded_mask == 0) t_ag = 2;
+                        else {
+                            int mm = __builtin_popcount((unsigned)((dec_occ[i] ^ rs) & coded_mask));
+                            int cm = __builtin_popcount((unsigned)coded_mask);
+                            t_ag = (mm == 0) ? 3 : ((mm * 2 <= cm) ? 2 : 1);
+                        }
+                        kt0 = (((size_t)t_self << 11) | ((size_t)tf6 << 5) | ((size_t)t_ag << 3)
+                             | ((size_t)t_pop_b << 1) | (size_t)(ph >= 4 ? 1 : 0)) & 4095u;
+                        uint32_t sk6 = (ph >= 4) ? c_face6 : p6;
+                        int tf_b = (tf_cnt > 5) ? 5 : tf_cnt;
+                        kt1 = (((size_t)t_self << 12) | ((size_t)(tf_b & 7) << 9) | ((size_t)sk6 << 3)
+                             | ((size_t)t_ag << 1) | (size_t)(sib_bin > 0 ? 1 : 0)) & 8191u;
+
+                        feat_t[0] = t_self ? 1 : -1;
+                        for (int k = 0; k < 6; ++k) {
+                            int8_t tv = tf_can[k] ? 1 : -1;
+                            int8_t sv = (ph >= 4) ? feat[26 + k] : feat[k];
+                            feat_t[1 + k]  = tv;
+                            feat_t[7 + k]  = (int8_t)(feat_t[0] * sv);
+                            feat_t[13 + k] = (int8_t)(tv * sv);
+                            feat_t[19 + k] = (r_nb6[i][k] != 0) ? 1 : -1;
+                        }
+                        feat_t[25] = (t_pop == 0) ? 1 : -1;
+                        feat_t[26] = (t_pop == 1) ? 1 : -1;
+                        feat_t[27] = (t_pop >= 2) ? 1 : -1;
+                        feat_t[28] = (t_ag == 3) ? 1 : -1;
+                        feat_t[29] = (t_ag == 1) ? 1 : -1;
+                        feat_t[30] = (tf_cnt >= 2) ? 1 : -1;
+                        feat_t[31] = 1;
+                        buf.conv_t.predict(feat_t, cst_t, cp_t);
+                    }
+                }
+                (void)kt0; (void)kt1; (void)cst_t; (void)cp_t; (void)feat_t;
+
                 const auto& L = lut();
-                int16_t st[11] = {
-                    cst_oh, cst_ori,
-                    L.st(buf.t0.prob(k0)), L.st(buf.t1.prob(k1)), L.st(buf.t2.prob(k2)),
-                    L.st(buf.t3.prob(k3)), L.st(buf.t4.prob(k4)), L.st(buf.t5.prob(k5)),
-                    L.st(buf.t6.prob(k6)), L.st(buf.t_oh.prob(k_oh)), L.st(buf.t_oh2.prob(k_oh2))
-                };
+                int16_t st[PhaseBufT<USE_4D>::NMIX];
+                st[0] = cst_oh; st[1] = cst_ori;
+                st[2] = L.st(buf.t0.prob(k0)); st[3] = L.st(buf.t1.prob(k1)); st[4] = L.st(buf.t2.prob(k2));
+                st[5] = L.st(buf.t3.prob(k3)); st[6] = L.st(buf.t4.prob(k4)); st[7] = L.st(buf.t5.prob(k5));
+                st[8] = L.st(buf.t6.prob(k6)); st[9] = L.st(buf.t_oh.prob(k_oh)); st[10] = L.st(buf.t_oh2.prob(k_oh2));
+                if constexpr (USE_4D) {
+                    st[11] = has_ref_lvl ? cst_t : 0;
+                    st[12] = has_ref_lvl ? L.st(buf.t_tmp0.prob(kt0)) : 0;
+                    st[13] = has_ref_lvl ? L.st(buf.t_tmp1.prob(kt1)) : 0;
+                }
 
                 int mc_full = (r_ori << 3) | ((sib_bin & 3) << 1) | ((cf_cnt >= 2) ? 1 : 0);
                 int mc = (n_mc == 64) ? mc_full : ((n_mc == 16) ? (mc_full >> 2) : (mc_full >> 4));
@@ -731,10 +927,18 @@ public:
                 buf.t0.update(k0, bit); buf.t1.update(k1, bit); buf.t2.update(k2, bit);
                 buf.t3.update(k3, bit); buf.t4.update(k4, bit); buf.t5.update(k5, bit);
                 buf.t6.update(k6, bit); buf.t_oh.update(k_oh, bit); buf.t_oh2.update(k_oh2, bit);
+                if constexpr (USE_4D) {
+                    if (has_ref_lvl) {
+                        buf.conv_t.update(feat_t, cp_t, bit);
+                        buf.t_tmp0.update(kt0, bit);
+                        buf.t_tmp1.update(kt1, bit);
+                    }
+                }
                 buf.mix.update(mc, st, pmix, bit);
                 buf.sse.update(sidx, bit, 6);
                 if (bit) dec_occ[i] |= (uint8_t)(1u << o);
             }
+            coded_mask |= (uint8_t)(1u << o);
         }
     }
 
@@ -968,6 +1172,273 @@ public:
             }
         }
         return true;
+    }
+
+    // PCC4-Oct4D: Pure-Integer 4D Temporal-Spatial Order-Free Octree (ZERO weights, ZERO libm on decode!)
+    static std::vector<uint8_t> encode_set_4d(
+        const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
+        const int64_t* prevX, const int64_t* prevY, const int64_t* prevZ, size_t n_prev,
+        const int32_t R_q16[9], const int32_t t_mm[3],
+        std::vector<uint32_t>* out_perm = nullptr)
+    {
+        if (!prevX || n_prev == 0) {
+            auto inner = encode_set(X, Y, Z, n, out_perm);
+            std::vector<uint8_t> out;
+            out.reserve(1 + inner.size());
+            out.push_back(0u);
+            out.insert(out.end(), inner.begin(), inner.end());
+            return out;
+        }
+        if (out_perm) { out_perm->clear(); out_perm->reserve(n); }
+        RangeEnc enc;
+        auto enc_u32 = [&](uint32_t v) { enc.enc_raw(v & 0xFFFFu, 16); enc.enc_raw(v >> 16, 16); };
+        auto enc_u64 = [&](uint64_t v) { enc_u32((uint32_t)v); enc_u32((uint32_t)(v >> 32)); };
+        enc.enc_raw(MAGIC, 8);
+        enc_u32((uint32_t)n);
+        if (n == 0) {
+            auto b = enc.finish();
+            std::vector<uint8_t> out{1u};
+            out.insert(out.end(), b.begin(), b.end());
+            return out;
+        }
+
+        int64_t xmin = X[0], xmax = X[0], ymin = Y[0], ymax = Y[0], zmin = Z[0], zmax = Z[0];
+        for (size_t i = 1; i < n; ++i) {
+            if (X[i] < xmin) xmin = X[i];
+            if (X[i] > xmax) xmax = X[i];
+            if (Y[i] < ymin) ymin = Y[i];
+            if (Y[i] > ymax) ymax = Y[i];
+            if (Z[i] < zmin) zmin = Z[i];
+            if (Z[i] > zmax) zmax = Z[i];
+        }
+        auto gcd_u = [](uint64_t a, uint64_t b) { while (b) { uint64_t t = a % b; a = b; b = t; } return a; };
+        uint64_t gx = 0, gy = 0, gz = 0;
+        for (size_t i = 0; i < n; ++i) {
+            gx = gcd_u(gx, (uint64_t)(X[i] - xmin));
+            gy = gcd_u(gy, (uint64_t)(Y[i] - ymin));
+            gz = gcd_u(gz, (uint64_t)(Z[i] - zmin));
+            if (gx == 1 && gy == 1 && gz == 1) break;
+        }
+        if (!gx) gx = 1;
+        if (!gy) gy = 1;
+        if (!gz) gz = 1;
+        uint64_t rx = (uint64_t)(xmax - xmin) / gx;
+        uint64_t ry = (uint64_t)(ymax - ymin) / gy;
+        uint64_t rz = (uint64_t)(zmax - zmin) / gz;
+        auto bits_of = [](uint64_t r) { return r == 0 ? 0 : (64 - __builtin_clzll(r)); };
+        int bx = bits_of(rx), by = bits_of(ry), bz = bits_of(rz);
+        int max_b = std::max({bx, by, bz});
+
+        enc_u64((uint64_t)xmin); enc_u64((uint64_t)ymin); enc_u64((uint64_t)zmin);
+        bool has_gcd = (gx > 1 || gy > 1 || gz > 1);
+        enc.enc_raw((uint32_t)bx, 6); enc.enc_raw((uint32_t)by, 6); enc.enc_raw((uint32_t)bz, 6);
+        enc.enc_raw(has_gcd ? 1u : 0u, 1);
+        if (has_gcd) { enc_u64(gx); enc_u64(gy); enc_u64(gz); }
+        for (int i = 0; i < 9; ++i) enc_u32((uint32_t)R_q16[i]);
+        for (int i = 0; i < 3; ++i) enc_u32((uint32_t)t_mm[i]);
+
+        if (max_b == 0) {
+            if (out_perm) for (size_t i = 0; i < n; ++i) out_perm->push_back((uint32_t)i);
+            auto b = enc.finish();
+            std::vector<uint8_t> out{1u};
+            out.insert(out.end(), b.begin(), b.end());
+            return out;
+        }
+
+        struct RawPt { uint32_t x, y, z, orig; };
+        struct Pt { uint32_t x, y, z, cnt, orig_beg; };
+        std::vector<RawPt> raw(n);
+        for (size_t i = 0; i < n; ++i)
+            raw[i] = {(uint32_t)((uint64_t)(X[i]-xmin)/gx), (uint32_t)((uint64_t)(Y[i]-ymin)/gy),
+                      (uint32_t)((uint64_t)(Z[i]-zmin)/gz), (uint32_t)i};
+        auto morton_lt = [](const RawPt& a, const RawPt& b) {
+            uint32_t dx = a.x ^ b.x, dy = a.y ^ b.y, dz = a.z ^ b.z;
+            uint32_t m = dx | dy | dz;
+            if (!m) return a.orig < b.orig;
+            int sh = 31 - __builtin_clz(m);
+            uint32_t oa = (((a.x >> sh) & 1u) << 2) | (((a.y >> sh) & 1u) << 1) | ((a.z >> sh) & 1u);
+            uint32_t ob = (((b.x >> sh) & 1u) << 2) | (((b.y >> sh) & 1u) << 1) | ((b.z >> sh) & 1u);
+            return oa < ob;
+        };
+        std::sort(raw.begin(), raw.end(), morton_lt);
+
+        std::vector<uint32_t> orig_idx(n);
+        for (size_t i = 0; i < n; ++i) orig_idx[i] = raw[i].orig;
+        std::vector<Pt> pts; pts.reserve(n);
+        bool has_dups = false;
+        for (size_t i = 0; i < n; ) {
+            size_t j = i + 1;
+            while (j < n && raw[j].x == raw[i].x && raw[j].y == raw[i].y && raw[j].z == raw[i].z) ++j;
+            uint32_t c = (uint32_t)(j - i);
+            if (c > 1) has_dups = true;
+            pts.push_back({raw[i].x, raw[i].y, raw[i].z, c, (uint32_t)i});
+            i = j;
+        }
+        std::vector<RawPt>().swap(raw);
+        enc.enc_raw(has_dups ? 1u : 0u, 1);
+
+        Oct4DRefPyramid ref4d = Oct4DRefPyramid::build_from_warped(
+            prevX, prevY, prevZ, n_prev, R_q16, t_mm, xmin, ymin, zmin, gx, gy, gz, bx, by, bz);
+
+        std::vector<uint32_t> cur_x{0}, cur_y{0}, cur_z{0}, cur_beg{0}, cur_end{(uint32_t)pts.size()};
+        std::vector<uint32_t> nxt_x, nxt_y, nxt_z, nxt_beg, nxt_end, dummy_out, idcm_pt_idx;
+        PhaseBufT<true> buf;
+        BitEst idcm_flag[32], idcm_bit[3][16];
+
+        for (int d = max_b - 1; d >= 0; --d) {
+            int ax = (d < bx) ? 1 : 0, ay = (d < by) ? 1 : 0, az = (d < bz) ? 1 : 0;
+            size_t M = cur_x.size();
+            std::vector<uint8_t> true_occ(M, 0), is_single(M, 0), dec_occ, was_idcm;
+            std::vector<uint32_t> single_x(M, 0), single_y(M, 0), single_z(M, 0);
+            std::vector<std::array<uint32_t, 9>> child_bounds(M);
+            for (size_t i = 0; i < M; ++i) {
+                uint32_t p = cur_beg[i], pe = cur_end[i];
+                if (pe - p == 1) {
+                    is_single[i] = 1;
+                    single_x[i] = pts[p].x; single_y[i] = pts[p].y; single_z[i] = pts[p].z;
+                }
+                uint8_t occ = 0;
+                for (int o = 0; o < 8; ++o) {
+                    child_bounds[i][o] = p;
+                    while (p < pe) {
+                        uint32_t ox = ax ? ((pts[p].x >> d) & 1u) : 0u;
+                        uint32_t oy = ay ? ((pts[p].y >> d) & 1u) : 0u;
+                        uint32_t oz = az ? ((pts[p].z >> d) & 1u) : 0u;
+                        if (((ox << 2) | (oy << 1) | oz) != (uint32_t)o) break;
+                        ++p;
+                    }
+                    if (p > child_bounds[i][o]) occ |= (uint8_t)(1u << o);
+                }
+                child_bounds[i][8] = pe;
+                true_occ[i] = occ;
+            }
+            process_level<RangeEnc, true, true>(enc, d, cur_x, cur_y, cur_z, true_occ,
+                                                is_single, single_x, single_y, single_z,
+                                                dec_occ, was_idcm, dummy_out, dummy_out, dummy_out,
+                                                bx, by, bz, buf, idcm_flag, idcm_bit, &ref4d);
+            nxt_x.clear(); nxt_y.clear(); nxt_z.clear(); nxt_beg.clear(); nxt_end.clear();
+            for (size_t i = 0; i < M; ++i) {
+                if (was_idcm[i]) { idcm_pt_idx.push_back(cur_beg[i]); continue; }
+                uint8_t occ = true_occ[i];
+                for (int o = 0; o < 8; ++o) {
+                    if (!((occ >> o) & 1u)) continue;
+                    nxt_x.push_back(ax ? ((cur_x[i] << 1) | ((o >> 2) & 1u)) : cur_x[i]);
+                    nxt_y.push_back(ay ? ((cur_y[i] << 1) | ((o >> 1) & 1u)) : cur_y[i]);
+                    nxt_z.push_back(az ? ((cur_z[i] << 1) | (o & 1u)) : cur_z[i]);
+                    nxt_beg.push_back(child_bounds[i][o]); nxt_end.push_back(child_bounds[i][o + 1]);
+                }
+            }
+            cur_x.swap(nxt_x); cur_y.swap(nxt_y); cur_z.swap(nxt_z);
+            cur_beg.swap(nxt_beg); cur_end.swap(nxt_end);
+        }
+
+        std::vector<uint32_t> final_pt_order;
+        final_pt_order.reserve(pts.size());
+        for (uint32_t pi : idcm_pt_idx) final_pt_order.push_back(pi);
+        for (size_t i = 0; i < cur_beg.size(); ++i) final_pt_order.push_back(cur_beg[i]);
+
+        if (has_dups) {
+            FactoredResidualCoder dup_cod(16, 16, 8, 8);
+            for (uint32_t pi : final_pt_order)
+                dup_cod.code_residual<RangeEnc, true>(enc, (int64_t)(pts[pi].cnt - 1), 0, 0, 0, 0);
+        }
+        if (out_perm) {
+            for (uint32_t pi : final_pt_order)
+                for (uint32_t k = 0; k < pts[pi].cnt; ++k) out_perm->push_back(orig_idx[pts[pi].orig_beg + k]);
+        }
+        auto b = enc.finish();
+        std::vector<uint8_t> out{1u};
+        out.insert(out.end(), b.begin(), b.end());
+        return out;
+    }
+
+    static bool decode_set_4d(
+        const uint8_t* data, size_t len,
+        const int64_t* prevX, const int64_t* prevY, const int64_t* prevZ, size_t n_prev,
+        std::vector<int64_t>& X, std::vector<int64_t>& Y, std::vector<int64_t>& Z)
+    {
+        if (len < 1) return false;
+        if (data[0] == 0u) return decode_set(data + 1, len - 1, X, Y, Z);
+        RangeDec dec(data + 1, len - 1);
+        auto dec_u32 = [&]() -> uint32_t {
+            uint32_t lo = dec.dec_raw(16); uint32_t hi = dec.dec_raw(16);
+            return lo | (hi << 16);
+        };
+        auto dec_u64 = [&]() -> uint64_t {
+            uint64_t lo = dec_u32(); uint64_t hi = dec_u32();
+            return lo | (hi << 32);
+        };
+        if (dec.dec_raw(8) != MAGIC) return false;
+        uint32_t n = dec_u32();
+        X.clear(); Y.clear(); Z.clear();
+        X.reserve(n); Y.reserve(n); Z.reserve(n);
+        if (n == 0) return true;
+
+        int64_t xmin = (int64_t)dec_u64(), ymin = (int64_t)dec_u64(), zmin = (int64_t)dec_u64();
+        int bx = (int)dec.dec_raw(6), by = (int)dec.dec_raw(6), bz = (int)dec.dec_raw(6);
+        int max_b = std::max({bx, by, bz});
+        bool has_gcd = (dec.dec_raw(1) != 0);
+        uint64_t gx = 1, gy = 1, gz = 1;
+        if (has_gcd) { gx = dec_u64(); gy = dec_u64(); gz = dec_u64(); }
+        int32_t R_q16[9]{}, t_mm[3]{};
+        for (int i = 0; i < 9; ++i) R_q16[i] = (int32_t)dec_u32();
+        for (int i = 0; i < 3; ++i) t_mm[i]  = (int32_t)dec_u32();
+
+        if (max_b == 0) { X.assign(n, xmin); Y.assign(n, ymin); Z.assign(n, zmin); return true; }
+        bool has_dups = (dec.dec_raw(1) != 0);
+
+        Oct4DRefPyramid ref4d = Oct4DRefPyramid::build_from_warped(
+            prevX, prevY, prevZ, n_prev, R_q16, t_mm, xmin, ymin, zmin, gx, gy, gz, bx, by, bz);
+
+        std::vector<uint32_t> cur_x{0}, cur_y{0}, cur_z{0}, nxt_x, nxt_y, nxt_z;
+        std::vector<uint32_t> idcm_x, idcm_y, idcm_z, empty_u32;
+        std::vector<uint8_t> empty_u8;
+        PhaseBufT<true> buf;
+        BitEst idcm_flag[32], idcm_bit[3][16];
+
+        for (int d = max_b - 1; d >= 0; --d) {
+            int ax = (d < bx) ? 1 : 0, ay = (d < by) ? 1 : 0, az = (d < bz) ? 1 : 0;
+            size_t M = cur_x.size();
+            std::vector<uint8_t> dec_occ, was_idcm;
+            process_level<RangeDec, false, true>(dec, d, cur_x, cur_y, cur_z, empty_u8,
+                                                 empty_u8, empty_u32, empty_u32, empty_u32,
+                                                 dec_occ, was_idcm, idcm_x, idcm_y, idcm_z,
+                                                 bx, by, bz, buf, idcm_flag, idcm_bit, &ref4d);
+            nxt_x.clear(); nxt_y.clear(); nxt_z.clear();
+            for (size_t i = 0; i < M; ++i) {
+                if (was_idcm[i]) continue;
+                uint8_t occ = dec_occ[i];
+                for (int o = 0; o < 8; ++o) {
+                    if (!((occ >> o) & 1u)) continue;
+                    nxt_x.push_back(ax ? ((cur_x[i] << 1) | ((o >> 2) & 1u)) : cur_x[i]);
+                    nxt_y.push_back(ay ? ((cur_y[i] << 1) | ((o >> 1) & 1u)) : cur_y[i]);
+                    nxt_z.push_back(az ? ((cur_z[i] << 1) | (o & 1u)) : cur_z[i]);
+                }
+            }
+            cur_x.swap(nxt_x); cur_y.swap(nxt_y); cur_z.swap(nxt_z);
+        }
+
+        size_t nu = idcm_x.size() + cur_x.size();
+        std::vector<uint32_t> cnts(nu, 1u);
+        if (has_dups) {
+            FactoredResidualCoder dup_cod(16, 16, 8, 8);
+            for (size_t i = 0; i < nu; ++i)
+                cnts[i] = 1u + (uint32_t)dup_cod.code_residual<RangeDec, false>(dec, 0, 0, 0, 0, 0);
+        }
+        size_t k = 0;
+        for (size_t i = 0; i < idcm_x.size(); ++i, ++k)
+            for (uint32_t c = 0; c < cnts[k]; ++c) {
+                X.push_back(xmin + (int64_t)((uint64_t)idcm_x[i] * gx));
+                Y.push_back(ymin + (int64_t)((uint64_t)idcm_y[i] * gy));
+                Z.push_back(zmin + (int64_t)((uint64_t)idcm_z[i] * gz));
+            }
+        for (size_t i = 0; i < cur_x.size(); ++i, ++k)
+            for (uint32_t c = 0; c < cnts[k]; ++c) {
+                X.push_back(xmin + (int64_t)((uint64_t)cur_x[i] * gx));
+                Y.push_back(ymin + (int64_t)((uint64_t)cur_y[i] * gy));
+                Z.push_back(zmin + (int64_t)((uint64_t)cur_z[i] * gz));
+            }
+        return X.size() == n;
     }
 };
 
