@@ -108,7 +108,7 @@ export class PointCloudViewer {
       this.lastX = e.clientX;
       this.lastY = e.clientY;
       if (this.dragMode === 'orbit') {
-        this.yaw += dx * 0.0075;
+        this.yaw -= dx * 0.0075;
         this.pitch = Math.max(-1.48, Math.min(1.48, this.pitch + dy * 0.0075));
       } else {
         this.panX += dx * 0.0025 * this.dist;
