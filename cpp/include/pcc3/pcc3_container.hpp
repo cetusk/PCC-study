@@ -43,7 +43,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef PCC3_NO_ZSTD
 #include <zstd.h>
+#endif
 
 namespace pcc3 {
 
@@ -489,6 +491,7 @@ public:
         if (idx.is_lossy) {
             for (int a = 0; a < 3; ++a) ft.i64(idx.qstep[a]);
         }
+#ifndef PCC3_NO_ZSTD
         if (idx.envelope.size() > 256) {
             size_t bound = ZSTD_compressBound(idx.envelope.size());
             std::vector<uint8_t> zbuf(bound);
@@ -506,6 +509,10 @@ public:
             ft.u8(0);
             ft.bytes(idx.envelope);
         }
+#else
+        ft.u8(0);
+        ft.bytes(idx.envelope);
+#endif
         ft.u32((uint32_t)idx.coldiv.size());
         for (const auto& kv : idx.coldiv) {
             ft.str(kv.first);
@@ -560,12 +567,17 @@ public:
         }
         uint8_t env_z = rd.u8();
         if (env_z == 1) {
+#ifndef PCC3_NO_ZSTD
             uint32_t orig_sz = rd.u32();
             auto zbuf = rd.bytes();
             if (!rd.ok) { err = "PCC3: truncated zstd envelope"; return false; }
             idx.envelope.resize(orig_sz);
             size_t r = ZSTD_decompress(idx.envelope.data(), orig_sz, zbuf.data(), zbuf.size());
             if (ZSTD_isError(r) || r != orig_sz) { err = "PCC3: zstd envelope decompress failed"; return false; }
+#else
+            err = "PCC3: zstd-compressed envelope requires native CLI build (PCC3_NO_ZSTD)";
+            return false;
+#endif
         } else {
             idx.envelope = rd.bytes();
         }
@@ -700,6 +712,9 @@ public:
             }
         };
 
+#ifdef PCC3_SINGLE_THREAD
+        worker();
+#else
         if (n_threads <= 1 || num_chunks <= 1) {
             worker();
         } else {
@@ -708,6 +723,7 @@ public:
             for (int t = 0; t < n_threads; ++t) pool.emplace_back(worker);
             for (auto& th : pool) th.join();
         }
+#endif
 
         double max_err2 = 0.0, sum_err2 = 0.0;
         for (const auto& c : chunks) {
@@ -788,6 +804,7 @@ public:
         return out;
     }
 
+#ifndef PCC3_NO_LAS_STREAM
     // Out-of-core 1-pass streaming LAS/LAZ packer (bounded RSS < 250 MB even at 50M+ points!)
     static bool pack_stream_las(const std::string& in_path, const std::string& out_path,
                                 PackStats* stats, const PackOptions& opts, std::string& err,
@@ -1250,6 +1267,8 @@ public:
         return true;
     }
 
+#endif // !PCC3_NO_LAS_STREAM
+
     // Strict multiset verification for --order-free (checks every point + ALL attributes!)
     static bool frames_multiset_equal(const pcc::Frame& a, const pcc::Frame& b, double eps, std::string& diff) {
         if (a.n != b.n) { diff = "multiset: point count mismatch"; return false; }
@@ -1383,12 +1402,17 @@ public:
             if (idx.is_lossy) for (int a = 0; a < 3; ++a) idx.qstep[a] = rd.i64();
             uint8_t env_z = rd.u8();
             if (env_z == 1) {
+#ifndef PCC3_NO_ZSTD
                 uint32_t orig_sz = rd.u32();
                 auto zbuf = rd.bytes();
                 if (!rd.ok) { err = "PCC3: truncated zstd envelope"; return false; }
                 idx.envelope.resize(orig_sz);
                 size_t r = ZSTD_decompress(idx.envelope.data(), orig_sz, zbuf.data(), zbuf.size());
                 if (ZSTD_isError(r) || r != orig_sz) { err = "PCC3: zstd envelope decompress failed"; return false; }
+#else
+                err = "PCC3: zstd-compressed envelope requires native CLI build (PCC3_NO_ZSTD)";
+                return false;
+#endif
             } else {
                 idx.envelope = rd.bytes();
             }
@@ -1501,6 +1525,9 @@ public:
                 }
             }
         };
+#ifdef PCC3_SINGLE_THREAD
+        worker();
+#else
         if (n_threads <= 1) worker();
         else {
             std::vector<std::thread> pool;
@@ -1508,6 +1535,7 @@ public:
             for (int t = 0; t < n_threads; ++t) pool.emplace_back(worker);
             for (auto& th : pool) th.join();
         }
+#endif
         if (any_fail.load()) return false;
 
         std::vector<size_t> begs(num_chunks, 0);
