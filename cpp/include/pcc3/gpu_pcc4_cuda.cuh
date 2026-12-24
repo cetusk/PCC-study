@@ -7,6 +7,7 @@
 #include "gpu_attr_lod_pcc4.hpp"
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
@@ -759,3 +760,5 @@ inline bool pcc4_rgb_lod_cuda_decode_impl(
 }
 
 } // namespace pcc4_gpu
+
+#include "gpu_pcc4_cuda_enc.cuh"

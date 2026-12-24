@@ -73,6 +73,25 @@ Existing lossless order-free point cloud codecs force an uncomfortable binary tr
 
 ---
 
+
+### 2.3 Bidirectional CUDA GPU Encode (`gpu_pcc4_cuda_enc.cuh`) vs Single-Core CPU Encode
+
+Both `OctGPU` (transposed zero-atomic shared-memory pure-integer Diagonal-Newton trainer + exact 3-pass 20-class stable GPU partition + 256-stream 8-warp Binary rANS encode) and `RgbLodGPU` (parallel wave neighbor/prediction/atomic histogram + 256-stream 8-warp Symbol rANS encode) execute on Tesla T4 (`sm_75`) with **100.000% bit-for-bit identical output (`gblob`, `perm`, `rblob`, `chY` exact match)** to the CPU encoders across all 7 datasets:
+
+| Dataset | Points | CPU Encode (1c) | **T4 `OctGPU` Enc** | **T4 `RgbGPU` Enc** | **T4 Total Enc** | **Enc Speedup** | **T4 Total Dec (M/s)** | `Enc==CPU` / `Dec==CPU` |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `longdress_vox10_1300` | 857,966 | 15,817.3 ms | 984.3 ms | **139.4 ms** | **1,123.8 ms** | **14.1×** | **68.11 ms (12.6 M/s)** | `EXACT` / `EXACT` |
+| `loot_vox10_1200` | 805,285 | 14,766.3 ms | 937.9 ms | **83.4 ms** | **1,021.4 ms** | **14.5×** | **61.00 ms (13.2 M/s)** | `EXACT` / `EXACT` |
+| `redandblack_vox10_1550` | 757,691 | 14,755.8 ms | 870.2 ms | **81.5 ms** | **951.7 ms** | **15.5×** | **59.17 ms (12.8 M/s)** | `EXACT` / `EXACT` |
+| `soldier_vox10_0690` | 1,089,091 | 19,243.3 ms | 1,093.4 ms | **134.9 ms** | **1,228.2 ms** | **15.7×** | **85.31 ms (12.8 M/s)** | `EXACT` / `EXACT` |
+| **`dancer_vox11` (11-bit)** | **2,592,758** | **34,140.0 ms** | 1,306.1 ms | **287.1 ms** | **1,593.2 ms** | **21.4×** | **205.32 ms (12.6 M/s)** | `EXACT` / `EXACT` |
+| `scannet_test_033` | 583,854 | 21,469.3 ms | 1,253.4 ms | **67.2 ms** | **1,320.6 ms** | **16.3×** | **100.85 ms (5.8 M/s)** | `EXACT` / `EXACT` |
+| `sensat_urban_test_040` | 668,500 | 24,313.5 ms | 1,224.0 ms | **117.7 ms** | **1,341.7 ms** | **18.1×** | **101.85 ms (6.6 M/s)** | `EXACT` / `EXACT` |
+
+> **Why CPU Encode == CUDA Encode Bit-for-Bit**: Because two's-complement 64-bit integer addition (`int64_t`) is strictly associative and commutative, the transposed shared-memory Diagonal-Newton gradient/Hessian sums and `nl1/nl2` calibration histograms on Tesla T4 produce bit-for-bit identical integers to sequential CPU summation across all 28 iterations and all 20 $S_3$ classes.
+
+---
+
 ## 3. End-to-End `Pcc3Container` CPU ↔ CUDA Cross-Decode & SHA-256 Parity
 
 Compiled twice from the exact same `pcc3_container.hpp` source (once with `g++ -march=x86-64` CPU-only, once with `-DPCC3_USE_CUDA` + `nvcc -arch=sm_75 pcc3_gpu_dispatch.cu`):

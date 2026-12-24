@@ -1981,7 +1981,11 @@ private:
                     std::vector<uint8_t> gblob;
                     if constexpr (GPU) {
                         if (pcc4_gpu::OctGpuPcc4::fits_u21_after_gcd(eX, eY, eZ, n)) {
+#ifdef PCC3_USE_CUDA
+                            auto raw_oct = pcc3_gpu::cuda_oct_gpu_encode(eX, eY, eZ, n, &perm);
+#else
                             auto raw_oct = pcc4_gpu::OctGpuPcc4::encode(eX, eY, eZ, n, &perm);
+#endif
                             gblob.reserve(4 + raw_oct.size());
                             gblob.push_back('O'); gblob.push_back('G'); gblob.push_back('4'); gblob.push_back(1u);
                             gblob.insert(gblob.end(), raw_oct.begin(), raw_oct.end());
@@ -2114,8 +2118,13 @@ private:
                     pcc4_gpu::RgbLodGpuPcc4::is_u8_rgb(vR.data(), vG.data(), vB.data(), n) &&
                     pcc4_gpu::RgbLodGpuPcc4::fits_u21(X_ptr, Y_ptr, Z_ptr, n)) {
                     std::vector<int64_t> chY;
+#ifdef PCC3_USE_CUDA
+                    auto rblob = pcc3_gpu::cuda_rgb_lod_gpu_encode(
+                        X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), chY, n);
+#else
                     auto rblob = pcc4_gpu::RgbLodGpuPcc4::encode(
                         X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), chY, n);
+#endif
                     body.str("RGB");
                     body.u8(CM_GPU_RGB_LOD);
                     body.bytes(rblob);
