@@ -6,6 +6,8 @@
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
 
+> **ブラウザ版 圧縮・復元＆再現性検証ラボ（GitHub Pages / WebAssembly）**: [https://cetusk.github.io/PCC-study/](https://cetusk.github.io/PCC-study/) — 実際の C++17 `PCC3`/`PCC4` コーデックを WebAssembly にコンパイルし、`.ply` / KITTI `.bin` / 非圧縮 `.las` / `.pcc3` のローカル圧縮・復元・3D プレビュー・SHA-256 ビット完全一致照合（WASM32 == x86-64 == CUDA）をブラウザ内で完結して検証できます。
+
 ---
 
 ## 論文（時系列順）

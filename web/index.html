@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCC-study · PCC4 WebAssembly 圧縮・復元＆再現性検証ラボ</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-badge">PCC4 · WASM</span>
+        <div>
+          <h1>PCC-study — 点群可逆圧縮・再現性検証ラボ</h1>
+          <p class="brand-sub">Pure-Integer Deterministic C++17 Codec in WebAssembly · 外部重みゼロ · CPU / CUDA / WASM SHA-256 完全一致</p>
+        </div>
+      </div>
+      <nav class="nav-links">
+        <a class="nav-pill" href="https://github.com/cetusk/PCC-study" target="_blank" rel="noopener">GitHub Repo</a>
+        <a class="nav-pill" href="./paper/pcc4.pdf" target="_blank" rel="noopener">Paper: PCC4 (PDF)</a>
+        <a class="nav-pill" href="./paper/pcc3.pdf" target="_blank" rel="noopener">PCC3 v4 (PDF)</a>
+        <a class="nav-pill" href="./paper/pcc3_gpu.pdf" target="_blank" rel="noopener">PCC3-GPU (PDF)</a>
+        <button id="btn-theme" class="nav-pill" type="button">☀️ Light</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Left column: Input, Samples, Options -->
+    <div class="col-stack">
+      <section class="card">
+        <h2 class="card-title">1. 点群ファイル読込 <span class="card-sub">100% ローカル処理</span></h2>
+        <div id="dropzone" class="dropzone">
+          <p class="drop-main">クリックまたはドラッグ＆ドロップ</p>
+          <p class="drop-hint">対応形式: <code>.ply</code> (ASCII/Binary・RGB対応) / KITTI <code>.bin</code> / 非圧縮 <code>.las</code> / <code>.pcc3</code></p>
+          <input id="file-input" type="file" accept=".ply,.bin,.las,.pcc3" hidden>
+        </div>
+        <div id="file-chip" class="file-chip hidden">
+          <span id="file-chip-name">—</span>
+          <span id="file-chip-size" style="color:var(--muted)">—</span>
+        </div>
+        <p style="font-size:11px;color:var(--muted);margin:8px 0 0">
+          すべての圧縮・復号・SHA-256 計算はお使いのブラウザ内 WebAssembly で完結し、点群データはサーバへ送信されません。
+        </p>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">2. 組み込み再現性サンプル <span class="card-sub">ワンクリック検証</span></h2>
+        <div class="sample-list">
+          <button class="sample-btn active" data-sample="1" type="button">
+            <div class="sample-top">
+              <span>kitti_sim_64ch.bin (64ch 回転 LiDAR)</span>
+              <span class="sample-tag">Track A</span>
+            </div>
+            <div class="sample-desc">58,861 点 · ブラインド順序保存 SensorLattice · 生 .bin SHA-256 完全一致</div>
+          </button>
+          <button class="sample-btn" data-sample="0" type="button">
+            <div class="sample-top">
+              <span>torus_rgb_vox10.ply (10-bit RGB 3D)</span>
+              <span class="sample-tag">Track B / C</span>
+            </div>
+            <div class="sample-desc">50,400 点 · Order-Free 八分木 + LoD RGB · CPU / CUDA / WASM 完全一致</div>
+          </button>
+          <button class="sample-btn" data-sample="2" type="button">
+            <div class="sample-top">
+              <span>airborne_als_tile.las (LAS 1.4 航空)</span>
+              <span class="sample-tag">PCC3 v4</span>
+            </div>
+            <div class="sample-desc">40,000 点 · 地形+建物+樹木マルチリターン · 生 .las SHA-256 完全一致</div>
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">3. 符号化プロファイル＆実行</h2>
+        <div class="seg-group">
+          <button class="seg-btn active" data-prof="0" type="button">--profile max</button>
+          <button class="seg-btn" data-prof="1" type="button">--profile fast</button>
+          <button class="seg-btn" data-prof="2" type="button">--profile gpu</button>
+        </div>
+        <div class="opt-row">
+          <label for="chk-orderfree">
+            <span><code>--order-free</code>（順序破棄・マルチセット完全可逆）</span>
+            <small>ON で Track B (OctV6+LoD-V3) または Track C (OctGPU+RgbLodGPU) を使用</small>
+          </label>
+          <input id="chk-orderfree" type="checkbox">
+        </div>
+        <div class="opt-row">
+          <label for="inp-eps">
+            <span><code>--eps</code> 誤差上限 [m]</span>
+            <small>0 = 100% 完全可逆（例: 0.005 で全点 5 mm 以内保証・属性は可逆）</small>
+          </label>
+          <input id="inp-eps" class="eps-input" type="number" min="0" step="0.001" value="0">
+        </div>
+
+        <button id="btn-run" class="btn-primary" type="button" disabled>圧縮 → 復元 → ビット一致検証を実行</button>
+
+        <div class="btn-row">
+          <button id="btn-dl-pcc3" class="btn-sec" type="button" disabled>.pcc3 を保存</button>
+          <button id="btn-dl-restored" class="btn-sec" type="button" disabled>復元ファイルを保存</button>
+        </div>
+        <button id="btn-dl-input" class="btn-sec" style="width:100%;margin-top:8px" type="button" disabled>現在の入力ファイルを保存（ネイティブ CLI 照合用）</button>
+
+        <div id="status-bar" class="status-bar">
+          <span class="spinner"></span>
+          <span id="status-text">初期化中...</span>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right column: 3D Viewer, KPIs, Breakdown, Reproducibility SHA-256 -->
+    <div class="col-stack">
+      <section class="card viewer-card">
+        <div class="viewer-wrap">
+          <canvas id="gl-canvas"></canvas>
+          <div class="viewer-hud-top">
+            <span id="hud-engine" class="hud-pill">PCC4 WASM Engine</span>
+            <span id="hud-pts" class="hud-pill">0 pts</span>
+          </div>
+        </div>
+        <div class="viewer-hud-bot">
+          <span id="viewer-bbox" style="font-family:var(--font-mono)">ドラッグ: 回転 · Shift+ドラッグ: 移動 · ホイール: 拡大縮小</span>
+          <div class="viewer-ctrl">
+            <label style="display:inline-flex;align-items:center;gap:5px">点サイズ <input id="pt-size" type="range" min="1" max="6" step="0.2" value="2.4" style="width:72px"></label>
+            <button id="btn-rot" type="button">自動回転: ON</button>
+            <button id="btn-reset-cam" type="button">視点リセット</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-lbl">圧縮ビットレート</div>
+          <div id="kpi-bpp" class="kpi-val">—</div>
+          <div id="kpi-bpp-sub" class="kpi-sub">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-lbl">圧縮率 / サイズ</div>
+          <div id="kpi-size" class="kpi-val">—</div>
+          <div id="kpi-size-sub" class="kpi-sub">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-lbl">WASM 処理時間</div>
+          <div id="kpi-time" class="kpi-val">—</div>
+          <div id="kpi-time-sub" class="kpi-sub">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-lbl">往復検証</div>
+          <div id="kpi-ver" class="kpi-val">—</div>
+          <div id="kpi-ver-sub" class="kpi-sub">—</div>
+        </div>
+      </div>
+
+      <section class="card">
+        <h2 class="card-title">ビット内訳 &amp; 列構成</h2>
+        <div class="bar-track">
+          <div id="bar-g" class="bar-seg-g" style="width:0%"></div>
+          <div id="bar-a" class="bar-seg-a" style="width:0%"></div>
+          <div id="bar-h" class="bar-seg-h" style="width:0%"></div>
+        </div>
+        <div class="bar-legend">
+          <span><i class="dot" style="background:var(--primary)"></i><span id="leg-g">Geom —</span></span>
+          <span><i class="dot" style="background:var(--purple)"></i><span id="leg-a">Attr —</span></span>
+          <span><i class="dot" style="background:var(--muted)"></i><span id="leg-h">Hdr/Footer —</span></span>
+        </div>
+        <details style="margin-top:10px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:600">列ごとの詳細スキーマ・消費バイトを表示</summary>
+          <table class="col-table">
+            <thead>
+              <tr><th>Column</th><th>Type</th><th class="num">Bytes</th><th class="num">bpp</th></tr>
+            </thead>
+            <tbody id="col-tbody"></tbody>
+          </table>
+        </details>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">再現性・SHA-256 ビット完全一致検証 <span class="card-sub">WASM32 == x86-64 == CUDA</span></h2>
+        <div id="verify-banner" class="verify-banner ok">
+          <span id="verify-title">検証待機中</span>
+          <span id="verify-detail" style="font-weight:500;font-size:11.5px">—</span>
+        </div>
+        <div class="hash-list">
+          <div class="hash-row">
+            <span class="hash-lbl">入力ファイル SHA-256</span>
+            <span id="sha-input" class="hash-val">—</span>
+            <button id="copy-in" class="copy-btn" type="button">Copy</button>
+          </div>
+          <div class="hash-row">
+            <span class="hash-lbl">圧縮 .pcc3 SHA-256</span>
+            <span id="sha-pcc3" class="hash-val">—</span>
+            <button id="copy-pcc3" class="copy-btn" type="button">Copy</button>
+          </div>
+          <div class="hash-row">
+            <span class="hash-lbl">復元ファイル SHA-256</span>
+            <span id="sha-restored" class="hash-val">—</span>
+            <button id="copy-rest" class="copy-btn" type="button">Copy</button>
+          </div>
+        </div>
+        <div class="cli-box">
+          <code id="cli-cmd">pcc3 pack input.bin out.pcc3 --profile max --verify</code>
+          <button id="copy-cli" class="copy-btn" type="button">Copy CLI</button>
+        </div>
+        <div class="cross-check">
+          <input id="cross-sha" class="cross-input" type="text" placeholder="ネイティブ CLI / CUDA で得た .pcc3 の SHA-256 を貼り付けて照合...">
+          <span id="cross-badge" class="cross-badge"></span>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer-note">
+    <span>PCC-study (Research Repository) · コンパイルフラグ: <code>-O3 -std=c++17 -fwrapv -ffp-contract=off</code></span>
+    <span>復号時 <code>libm</code> / 浮動小数点依存ゼロ · 決定論的純整数コーデック</span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

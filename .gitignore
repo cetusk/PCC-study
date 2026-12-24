@@ -46,3 +46,7 @@ __pycache__/
 *.laz.base
 cpp/build_native/
 !cpp/tests/fixtures/*.pcc2
+
+# ---- WASM ビルド生成物（GitHub Actions が Pages へ自動ビルド）
+/web/wasm/
+/_site/
