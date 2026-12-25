@@ -208,6 +208,7 @@ enum ColMode : uint8_t {
     CM_SENSOR_2D = 7,
     CM_RGB_LOD_P4 = 8,
     CM_RGB_LOD_P5 = 9,
+    CM_RGB_LOD_P6 = 10,
     CM_GPU_COL   = 21,
     CM_GPU_BYTE8 = 22,
     CM_GPU_RGB     = 23,
@@ -2024,11 +2025,11 @@ private:
                             if (breakdown) breakdown->push_back({"GEOM(Octree-Mix)", gblob.size()});
                         }
                     } else if constexpr (!FAST) {
-                        auto raw_oct = pcc4::OctreeCheckerboardV6::encode_set(eX, eY, eZ, n, &perm);
+                        auto raw_oct = pcc4::OctreeCheckerboardV6::encode_set(eX, eY, eZ, n, &perm, true);
                         gblob.reserve(4 + raw_oct.size());
-                        gblob.push_back('O'); gblob.push_back('C'); gblob.push_back('4'); gblob.push_back(1u);
+                        gblob.push_back('O'); gblob.push_back('C'); gblob.push_back('6'); gblob.push_back(1u);
                         gblob.insert(gblob.end(), raw_oct.begin(), raw_oct.end());
-                        if (breakdown) breakdown->push_back({"GEOM(PCC4-OctV6)", gblob.size()});
+                        if (breakdown) breakdown->push_back({"GEOM(PCC6-OctRG)", gblob.size()});
                     } else {
                         gblob = OctreeMixCodec::encode_set(eX, eY, eZ, n, &perm);
                         if (breakdown) breakdown->push_back({"GEOM(Octree-Mix)", gblob.size()});
@@ -2197,27 +2198,34 @@ private:
             bool use_p4_lod = (!FAST && order_free && X_ptr != nullptr && n >= 256 &&
                                pcc4::LodCheckerboardRgbV3::is_u8_rgb(vR.data(), vG.data(), vB.data(), n));
             if (use_p4_lod) {
-                int copy_probe = pcc4::LodCheckerboardRgbV4::probe_copy_mode(
+                bool use_coons = pcc4::LodCheckerboardRgbV4::is_dense_manifold(X_ptr, Y_ptr, Z_ptr, n);
+                int cp_probe = pcc4::LodCheckerboardRgbV4::probe_copy_mode(
                     X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), n);
-                bool use_copy = (copy_probe == 1);
+                bool use_copy = false;
                 std::vector<uint8_t> bs;
                 std::vector<int64_t> dR, dG, dB, chY;
-                if (copy_probe >= 0) {
+                auto run_enc = [&](RangeEnc& e, std::vector<int64_t>& y_out, bool cp) {
+                    if (use_coons) {
+                        pcc4::LodCheckerboardRgbV4::process<RangeEnc, true, true>(
+                            e, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
+                            dR, dG, dB, y_out, n, cp);
+                    } else {
+                        pcc4::LodCheckerboardRgbV4::process<RangeEnc, true, false>(
+                            e, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
+                            dR, dG, dB, y_out, n, cp);
+                    }
+                };
+                if (cp_probe >= 0) {
+                    use_copy = (cp_probe == 1);
                     RangeEnc enc;
-                    pcc4::LodCheckerboardRgbV4::process<RangeEnc, true>(
-                        enc, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
-                        dR, dG, dB, chY, n, use_copy);
+                    run_enc(enc, chY, use_copy);
                     bs = enc.finish();
                 } else {
                     RangeEnc enc0, enc1;
                     std::vector<int64_t> chY0, chY1;
-                    pcc4::LodCheckerboardRgbV4::process<RangeEnc, true>(
-                        enc0, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
-                        dR, dG, dB, chY0, n, false);
+                    run_enc(enc0, chY0, false);
                     auto bs0 = enc0.finish();
-                    pcc4::LodCheckerboardRgbV4::process<RangeEnc, true>(
-                        enc1, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
-                        dR, dG, dB, chY1, n, true);
+                    run_enc(enc1, chY1, true);
                     auto bs1 = enc1.finish();
                     if (bs1.size() < bs0.size()) {
                         use_copy = true; bs = std::move(bs1); chY = std::move(chY1);
@@ -2226,7 +2234,7 @@ private:
                     }
                 }
                 body.str("RGB");
-                body.u8(CM_RGB_LOD_P5);
+                body.u8(use_coons ? CM_RGB_LOD_P6 : CM_RGB_LOD_P5);
                 body.u8(use_copy ? 1u : 0u);
                 body.bytes(bs);
                 col_data["__luma_Y__"] = std::move(chY);
@@ -2237,7 +2245,12 @@ private:
                 ++s3_cnt;
                 size_t sz = body.buf.size() - before;
                 out_attr_bytes += sz;
-                if (breakdown) breakdown->push_back({use_copy ? "RGB(PCC5-Biharm+3DLZ)" : "RGB(PCC5-Biharm)", sz});
+                if (breakdown) {
+                    const char* lbl = use_coons
+                        ? (use_copy ? "RGB(PCC6-Coons+3DLZ)" : "RGB(PCC6-Coons)")
+                        : (use_copy ? "RGB(PCC5-Biharm+3DLZ)" : "RGB(PCC5-Biharm)");
+                    breakdown->push_back({lbl, sz});
+                }
             } else {
                 bool rgb_sp = !FAST && (X_ptr != nullptr) &&
                               probe_spatial_helpful(vG.data(), nullptr, X_ptr, Y_ptr, Z_ptr, n, sx, sy);
@@ -2473,6 +2486,24 @@ private:
                 decoded_cont.push_back({"blue", col_vecs["blue"].data()});
                 return true;
             }
+            if (mode == CM_RGB_LOD_P6) {
+                uint8_t p6_flags = rd.u8();
+                auto bs = rd.bytes();
+                if (!rd.ok || X_ptr == nullptr) return false;
+                RangeDec dec(bs.data(), bs.size());
+                std::vector<int64_t> vR, vG, vB;
+                pcc4::LodCheckerboardRgbV4::process<RangeDec, false, true>(
+                    dec, X_ptr, Y_ptr, Z_ptr, nullptr, nullptr, nullptr,
+                    vR, vG, vB, luma_y_keep, n, (p6_flags & 1u) != 0);
+                decoded_cont.push_back({"__luma_Y__", luma_y_keep.data()});
+                col_vecs["red"] = std::move(vR);
+                col_vecs["green"] = std::move(vG);
+                col_vecs["blue"] = std::move(vB);
+                decoded_cont.push_back({"red", col_vecs["red"].data()});
+                decoded_cont.push_back({"green", col_vecs["green"].data()});
+                decoded_cont.push_back({"blue", col_vecs["blue"].data()});
+                return true;
+            }
             if (mode == CM_RGB_GRP) {
                 uint8_t rgb_sp = rd.u8();
                 auto bs = rd.bytes();
@@ -2599,7 +2630,7 @@ private:
             std::vector<int64_t> dX, dY, dZ;
             if (use_oct) {
                 bool is_p4_oct_gpu = (gblob.size() >= 4 && gblob[0] == 'O' && gblob[1] == 'G' && gblob[2] == '4' && gblob[3] == 1u);
-                bool is_p4_oct = (gblob.size() >= 4 && gblob[0] == 'O' && gblob[1] == 'C' && gblob[2] == '4' && gblob[3] == 1u);
+                bool is_p4_oct = (gblob.size() >= 4 && gblob[0] == 'O' && gblob[1] == 'C' && (gblob[2] == '4' || gblob[2] == '6') && gblob[3] == 1u);
                 bool ok_oct = false;
                 if (is_p4_oct_gpu) {
 #ifdef PCC3_USE_CUDA
