@@ -459,7 +459,7 @@ static std::string detect_engine_label(const pcc::Frame& fr, const pcc3::PackOpt
     if (opts.order_free) {
         if (opts.gpu_profile) return "PCC4 Track C (OctGPU S3 + RgbLodGPU 256-st rANS)";
         if (opts.fast_profile) return "PCC3 v4 Fast (Octree-Mix + Morton)";
-        return "PCC5 (OctV6 48-way O_h + Biharmonic LoD-V4 + 3D-LZ)";
+        return "PCC6 (OctRG 48-way O_h + DEC Coons-Biharmonic LoD-V5 + 3D-LZ)";
     }
     if (fr.source_kind == "kitti") {
         if (opts.gpu_profile) return "PCC4 Track A GPU (SensorLattice 2-Wave rANS)";

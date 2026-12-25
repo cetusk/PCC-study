@@ -167,6 +167,231 @@ private:
 
 // Pure-integer 4D Temporal Reference Pyramid for OctreeCheckerboardV6 (ZERO floats, ZERO libm!)
 // Handles arbitrary non-cubic (bx, by, bz) bounding boxes (e.g. LiDAR bx=11, by=11, bz=7).
+
+// PCC6 Track 6: Measure-Theoretic Non-Rigid Block Optimal Transport Flow (pure integer on decode!)
+struct BlockFlow4D {
+    int64_t bxy_mm  = 8000;
+    int64_t bz_mm   = 4000;
+    int64_t step_mm = 50;
+    std::vector<uint8_t> moved_bits; // 1 bit per deterministically sorted occupied block
+    std::vector<int16_t> dx, dy, dz; // sparse integer shifts in step_mm units
+
+    static inline int64_t floor_div(int64_t a, int64_t b) {
+        return (a >= 0) ? (a / b) : ((a - b + 1) / b);
+    }
+    static inline int64_t round_div(int64_t a, int64_t b) {
+        return (a >= 0) ? ((a + (b >> 1)) / b) : -((-a + (b >> 1)) / b);
+    }
+    static inline uint64_t blk_key(int64_t x, int64_t y, int64_t z) {
+        return ((uint64_t)((x + 1048576LL) & 0x1FFFFFLL) << 42)
+             | ((uint64_t)((y + 1048576LL) & 0x1FFFFFLL) << 21)
+             |  (uint64_t)((z + 1048576LL) & 0x1FFFFFLL);
+    }
+
+    template <typename Enc>
+    void encode_to(Enc& enc) const {
+        enc.enc_raw((uint32_t)bxy_mm, 16);
+        enc.enc_raw((uint32_t)bz_mm, 16);
+        enc.enc_raw((uint32_t)step_mm, 16);
+        uint32_t nblk = (uint32_t)moved_bits.size();
+        enc.enc_raw(nblk & 0xFFFFu, 16);
+        enc.enc_raw(nblk >> 16, 8);
+        pcc3::BitEst b_mv;
+        for (uint32_t i = 0; i < nblk; ++i) {
+            int b = moved_bits[i] ? 1 : 0;
+            enc.enc_bit(b_mv.prob12(), b);
+            b_mv.update(b);
+        }
+        pcc3::BitEst b_nz[3], b_sg[3], b_mag[3][8];
+        auto enc_s = [&](int ax, int16_t v) {
+            int nz = (v != 0) ? 1 : 0;
+            enc.enc_bit(b_nz[ax].prob12(), nz); b_nz[ax].update(nz);
+            if (!nz) return;
+            int sg = (v < 0) ? 1 : 0;
+            enc.enc_bit(b_sg[ax].prob12(), sg); b_sg[ax].update(sg);
+            uint32_t mag = (uint32_t)(sg ? -v : v) - 1u;
+            int bits = (mag == 0) ? 0 : (32 - __builtin_clz(mag));
+            for (int k = 0; k < 7; ++k) {
+                int cont = (bits > k) ? 1 : 0;
+                enc.enc_bit(b_mag[ax][k].prob12(), cont); b_mag[ax][k].update(cont);
+                if (!cont) break;
+            }
+            if (bits > 1) enc.enc_raw(mag & ((1u << (bits - 1)) - 1u), bits - 1);
+        };
+        for (size_t i = 0; i < dx.size(); ++i) {
+            enc_s(0, dx[i]); enc_s(1, dy[i]); enc_s(2, dz[i]);
+        }
+    }
+
+    template <typename Dec>
+    void decode_from(Dec& dec) {
+        bxy_mm  = (int64_t)dec.dec_raw(16);
+        bz_mm   = (int64_t)dec.dec_raw(16);
+        step_mm = (int64_t)dec.dec_raw(16);
+        uint32_t lo = dec.dec_raw(16), hi = dec.dec_raw(8);
+        uint32_t nblk = lo | (hi << 16);
+        moved_bits.resize(nblk);
+        pcc3::BitEst b_mv;
+        size_t nmv = 0;
+        for (uint32_t i = 0; i < nblk; ++i) {
+            int b = dec.dec_bit(b_mv.prob12());
+            b_mv.update(b);
+            moved_bits[i] = (uint8_t)b;
+            if (b) ++nmv;
+        }
+        pcc3::BitEst b_nz[3], b_sg[3], b_mag[3][8];
+        auto dec_s = [&](int ax) -> int16_t {
+            int nz = dec.dec_bit(b_nz[ax].prob12()); b_nz[ax].update(nz);
+            if (!nz) return 0;
+            int sg = dec.dec_bit(b_sg[ax].prob12()); b_sg[ax].update(sg);
+            int bits = 0;
+            for (int k = 0; k < 7; ++k) {
+                int cont = dec.dec_bit(b_mag[ax][k].prob12()); b_mag[ax][k].update(cont);
+                if (!cont) break;
+                bits = k + 1;
+            }
+            uint32_t mag = 0;
+            if (bits == 1) mag = 1;
+            else if (bits > 1) mag = (1u << (bits - 1)) | (uint32_t)dec.dec_raw(bits - 1);
+            int32_t val = (int32_t)(mag + 1u);
+            return (int16_t)(sg ? -val : val);
+        };
+        dx.resize(nmv); dy.resize(nmv); dz.resize(nmv);
+        for (size_t i = 0; i < nmv; ++i) {
+            dx[i] = dec_s(0); dy[i] = dec_s(1); dz[i] = dec_s(2);
+        }
+    }
+
+    // Deterministic pure-integer rigid warp + sorted occupied block partition
+    static void rigid_warp_and_partition(
+        const int64_t* pX, const int64_t* pY, const int64_t* pZ, size_t np,
+        const int32_t R_q16[9], const int32_t t_mm[3],
+        int64_t bxy, int64_t bz,
+        std::vector<int64_t>& wX, std::vector<int64_t>& wY, std::vector<int64_t>& wZ,
+        std::vector<uint32_t>& pt_blk_idx, size_t& out_nblk)
+    {
+        wX.resize(np); wY.resize(np); wZ.resize(np);
+        std::vector<std::pair<uint64_t, uint32_t>> kpt(np);
+        for (size_t i = 0; i < np; ++i) {
+            int64_t x = pX[i], y = pY[i], z = pZ[i];
+            int64_t wx = (((int64_t)R_q16[0]*x + (int64_t)R_q16[1]*y + (int64_t)R_q16[2]*z + 32768LL) >> 16) + t_mm[0];
+            int64_t wy = (((int64_t)R_q16[3]*x + (int64_t)R_q16[4]*y + (int64_t)R_q16[5]*z + 32768LL) >> 16) + t_mm[1];
+            int64_t wz = (((int64_t)R_q16[6]*x + (int64_t)R_q16[7]*y + (int64_t)R_q16[8]*z + 32768LL) >> 16) + t_mm[2];
+            wX[i] = wx; wY[i] = wy; wZ[i] = wz;
+            kpt[i] = {blk_key(floor_div(wx, bxy), floor_div(wy, bxy), floor_div(wz, bz)), (uint32_t)i};
+        }
+        std::sort(kpt.begin(), kpt.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+        pt_blk_idx.resize(np);
+        uint32_t bi = 0;
+        for (size_t i = 0; i < np; ) {
+            uint64_t k = kpt[i].first;
+            while (i < np && kpt[i].first == k) { pt_blk_idx[kpt[i].second] = bi; ++i; }
+            ++bi;
+        }
+        out_nblk = bi;
+    }
+
+    // Encoder-only multi-scale discrete Block Optimal Transport solver
+    static BlockFlow4D solve(
+        const int64_t* pX, const int64_t* pY, const int64_t* pZ, size_t np,
+        const int64_t* cX, const int64_t* cY, const int64_t* cZ, size_t nc,
+        const int32_t R_q16[9], const int32_t t_mm[3], int64_t q_mm,
+        int64_t bxy = 8000, int64_t bz = 4000)
+    {
+        BlockFlow4D bf;
+        bf.bxy_mm = bxy; bf.bz_mm = bz;
+        if (q_mm < 1) q_mm = 1;
+        bf.step_mm = std::max<int64_t>(q_mm, 20);
+        if (np == 0 || nc == 0) return bf;
+
+        int64_t g0 = q_mm;
+        int64_t g1 = std::max<int64_t>(q_mm * 2, 80);
+        int64_t g2 = std::max<int64_t>(q_mm * 4, 200);
+
+        auto build_set = [&](int64_t g) {
+            std::vector<uint64_t> ks; ks.reserve(nc);
+            for (size_t i = 0; i < nc; ++i)
+                ks.push_back(blk_key(round_div(cX[i], g), round_div(cY[i], g), round_div(cZ[i], g)));
+            std::sort(ks.begin(), ks.end());
+            ks.erase(std::unique(ks.begin(), ks.end()), ks.end());
+            return ks;
+        };
+        auto has_key = [](const std::vector<uint64_t>& ks, uint64_t k) -> bool {
+            return std::binary_search(ks.begin(), ks.end(), k);
+        };
+        auto set0 = build_set(g0);
+        auto set1 = build_set(g1);
+        auto set2 = (q_mm < 50) ? build_set(g2) : std::vector<uint64_t>{};
+
+        std::vector<int64_t> wX, wY, wZ;
+        std::vector<uint32_t> pt_blk;
+        size_t nblk = 0;
+        rigid_warp_and_partition(pX, pY, pZ, np, R_q16, t_mm, bxy, bz, wX, wY, wZ, pt_blk, nblk);
+        std::vector<std::vector<uint32_t>> blk_pts(nblk);
+        for (size_t i = 0; i < np; ++i) blk_pts[pt_blk[i]].push_back((uint32_t)i);
+
+        bf.moved_bits.assign(nblk, 0);
+        int64_t max_xy = std::min<int64_t>(30, std::max<int64_t>(6, 600 / bf.step_mm));
+        int64_t max_z  = std::min<int64_t>(3,  std::max<int64_t>(1, 100 / bf.step_mm));
+        int w0 = (q_mm >= 50) ? 4 : 3;
+        int w1 = 2;
+        int w2 = (q_mm >= 50) ? 0 : 1;
+        int wsum = w0 + w1 + w2;
+
+        for (size_t b = 0; b < nblk; ++b) {
+            const auto& idxs = blk_pts[b];
+            if (idxs.size() < 80) continue;
+            size_t stride = std::max<size_t>(1, idxs.size() / 256);
+            auto score_mm = [&](int64_t dmx, int64_t dmy, int64_t dmz) -> int {
+                int sc = 0;
+                for (size_t u = 0; u < idxs.size(); u += stride) {
+                    size_t i = idxs[u];
+                    int64_t x = wX[i] + dmx, y = wY[i] + dmy, z = wZ[i] + dmz;
+                    if (has_key(set0, blk_key(round_div(x, g0), round_div(y, g0), round_div(z, g0)))) sc += w0;
+                    if (w1 && has_key(set1, blk_key(round_div(x, g1), round_div(y, g1), round_div(z, g1)))) sc += w1;
+                    if (w2 && has_key(set2, blk_key(round_div(x, g2), round_div(y, g2), round_div(z, g2)))) sc += w2;
+                }
+                return sc;
+            };
+            int base_sc = score_mm(0, 0, 0);
+            int best_sc = base_sc;
+            int64_t bx = 0, by = 0, bz_s = 0;
+            int64_t cstep = std::max<int64_t>(2, max_xy / 3);
+            for (int64_t sx = -max_xy; sx <= max_xy; sx += cstep)
+                for (int64_t sy = -max_xy; sy <= max_xy; sy += cstep) {
+                    if (sx == 0 && sy == 0) continue;
+                    int s = score_mm(sx * bf.step_mm, sy * bf.step_mm, 0);
+                    if (s > best_sc) { best_sc = s; bx = sx; by = sy; bz_s = 0; }
+                }
+            if (cstep > 2) {
+                int64_t cx = bx, cy = by, ms = std::max<int64_t>(1, cstep / 2);
+                for (int64_t sx = cx - cstep; sx <= cx + cstep; sx += ms)
+                    for (int64_t sy = cy - cstep; sy <= cy + cstep; sy += ms) {
+                        if (std::abs(sx) > max_xy || std::abs(sy) > max_xy) continue;
+                        int s = score_mm(sx * bf.step_mm, sy * bf.step_mm, 0);
+                        if (s > best_sc) { best_sc = s; bx = sx; by = sy; bz_s = 0; }
+                    }
+            }
+            int64_t fx = bx, fy = by;
+            for (int64_t sx = fx - 2; sx <= fx + 2; ++sx)
+                for (int64_t sy = fy - 2; sy <= fy + 2; ++sy)
+                    for (int64_t sz = -max_z; sz <= max_z; ++sz) {
+                        if (std::abs(sx) > max_xy || std::abs(sy) > max_xy) continue;
+                        if (sx == 0 && sy == 0 && sz == 0) continue;
+                        int s = score_mm(sx * bf.step_mm, sy * bf.step_mm, sz * bf.step_mm);
+                        if (s > best_sc) { best_sc = s; bx = sx; by = sy; bz_s = sz; }
+                    }
+            if ((best_sc - base_sc) * (int)stride >= 18 * wsum && (bx != 0 || by != 0 || bz_s != 0)) {
+                bf.moved_bits[b] = 1;
+                bf.dx.push_back((int16_t)bx);
+                bf.dy.push_back((int16_t)by);
+                bf.dz.push_back((int16_t)bz_s);
+            }
+        }
+        return bf;
+    }
+};
+
 struct Oct4DRefPyramid {
     struct LevelRef {
         std::vector<uint64_t> keys; // sorted 63-bit Morton parent keys at level d
@@ -201,7 +426,8 @@ struct Oct4DRefPyramid {
         const int32_t R_q16[9], const int32_t t_mm[3],
         int64_t xmin, int64_t ymin, int64_t zmin,
         uint64_t gx, uint64_t gy, uint64_t gz,
-        int bx, int by, int bz)
+        int bx, int by, int bz,
+        const BlockFlow4D* bf = nullptr)
     {
         Oct4DRefPyramid P;
         int max_b = std::max({bx, by, bz});
@@ -214,18 +440,48 @@ struct Oct4DRefPyramid {
         struct U3 { uint32_t x, y, z; };
         std::vector<U3> pts;
         pts.reserve(np);
-        for (size_t i = 0; i < np; ++i) {
-            int64_t x = pX[i], y = pY[i], z = pZ[i];
-            int64_t wx = (((int64_t)R_q16[0]*x + (int64_t)R_q16[1]*y + (int64_t)R_q16[2]*z + 32768LL) >> 16) + t_mm[0];
-            int64_t wy = (((int64_t)R_q16[3]*x + (int64_t)R_q16[4]*y + (int64_t)R_q16[5]*z + 32768LL) >> 16) + t_mm[1];
-            int64_t wz = (((int64_t)R_q16[6]*x + (int64_t)R_q16[7]*y + (int64_t)R_q16[8]*z + 32768LL) >> 16) + t_mm[2];
-            int64_t dx = wx - xmin, dy = wy - ymin, dz = wz - zmin;
-            if (dx < 0 || dy < 0 || dz < 0) continue;
-            uint64_t ux = ((uint64_t)dx + (gx >> 1)) / gx;
-            uint64_t uy = ((uint64_t)dy + (gy >> 1)) / gy;
-            uint64_t uz = ((uint64_t)dz + (gz >> 1)) / gz;
-            if (ux >= limx || uy >= limy || uz >= limz) continue;
-            pts.push_back({(uint32_t)ux, (uint32_t)uy, (uint32_t)uz});
+        if (bf && !bf->moved_bits.empty()) {
+            std::vector<int64_t> wX, wY, wZ;
+            std::vector<uint32_t> pt_blk;
+            size_t nblk = 0;
+            BlockFlow4D::rigid_warp_and_partition(
+                pX, pY, pZ, np, R_q16, t_mm, bf->bxy_mm, bf->bz_mm, wX, wY, wZ, pt_blk, nblk);
+            std::vector<int64_t> sx(nblk, 0), sy(nblk, 0), sz(nblk, 0);
+            size_t mi = 0;
+            for (size_t b = 0; b < nblk && b < bf->moved_bits.size(); ++b) {
+                if (bf->moved_bits[b]) {
+                    sx[b] = (int64_t)bf->dx[mi] * bf->step_mm;
+                    sy[b] = (int64_t)bf->dy[mi] * bf->step_mm;
+                    sz[b] = (int64_t)bf->dz[mi] * bf->step_mm;
+                    ++mi;
+                }
+            }
+            for (size_t i = 0; i < np; ++i) {
+                uint32_t b = pt_blk[i];
+                int64_t dx = (wX[i] + sx[b]) - xmin;
+                int64_t dy = (wY[i] + sy[b]) - ymin;
+                int64_t dz = (wZ[i] + sz[b]) - zmin;
+                if (dx < 0 || dy < 0 || dz < 0) continue;
+                uint64_t ux = ((uint64_t)dx + (gx >> 1)) / gx;
+                uint64_t uy = ((uint64_t)dy + (gy >> 1)) / gy;
+                uint64_t uz = ((uint64_t)dz + (gz >> 1)) / gz;
+                if (ux >= limx || uy >= limy || uz >= limz) continue;
+                pts.push_back({(uint32_t)ux, (uint32_t)uy, (uint32_t)uz});
+            }
+        } else {
+            for (size_t i = 0; i < np; ++i) {
+                int64_t x = pX[i], y = pY[i], z = pZ[i];
+                int64_t wx = (((int64_t)R_q16[0]*x + (int64_t)R_q16[1]*y + (int64_t)R_q16[2]*z + 32768LL) >> 16) + t_mm[0];
+                int64_t wy = (((int64_t)R_q16[3]*x + (int64_t)R_q16[4]*y + (int64_t)R_q16[5]*z + 32768LL) >> 16) + t_mm[1];
+                int64_t wz = (((int64_t)R_q16[6]*x + (int64_t)R_q16[7]*y + (int64_t)R_q16[8]*z + 32768LL) >> 16) + t_mm[2];
+                int64_t dx = wx - xmin, dy = wy - ymin, dz = wz - zmin;
+                if (dx < 0 || dy < 0 || dz < 0) continue;
+                uint64_t ux = ((uint64_t)dx + (gx >> 1)) / gx;
+                uint64_t uy = ((uint64_t)dy + (gy >> 1)) / gy;
+                uint64_t uz = ((uint64_t)dz + (gz >> 1)) / gz;
+                if (ux >= limx || uy >= limy || uz >= limz) continue;
+                pts.push_back({(uint32_t)ux, (uint32_t)uy, (uint32_t)uz});
+            }
         }
         std::vector<std::pair<uint64_t, uint8_t>> tmp;
         tmp.reserve(pts.size());
@@ -259,7 +515,8 @@ struct Oct4DRefPyramid {
 
 class OctreeCheckerboardV6 {
 public:
-    static constexpr uint8_t MAGIC = 0xC9;
+    static constexpr uint8_t MAGIC    = 0xC9; // Legacy PCC4 OctV6 (level-reset)
+    static constexpr uint8_t MAGIC_RG = 0xCA; // PCC6 Real-Space RG Cross-Scale Flow
 
     static constexpr int8_t NB26[26][3] = {
         {-1,0,0}, {1,0,0}, {0,-1,0}, {0,1,0}, {0,0,-1}, {0,0,1},
@@ -411,35 +668,90 @@ public:
         static constexpr int NF = 180;
         static constexpr int NF_T = 32;
         static constexpr int NMIX = USE_4D ? 14 : 11;
+        bool use_rg = false;
+        bool has_pe = false, has_po = false;
         OctAdaConv3D<NF> conv_oh[10];
+        OctAdaConv3D<NF> conv_oh_pe[10], conv_oh_po[10];
         OctAdaConv3D<NF> conv_ori[8];
+        OctAdaConv3D<NF> conv_ori_pe[8], conv_ori_po[8];
         OctAdaConv3D<NF_T> conv_t;
         OctKtTable t0, t1, t2, t3, t4, t5, t6, t_oh, t_oh2, t_tmp0, t_tmp1;
+        OctKtTable t_oh_pe, t_oh_po, t_oh2_pe, t_oh2_po;
         OctCleanMixer<NMIX> mix;
         SseTable sse;
 
-        PhaseBufT()
-            : t0(65536), t1(65536), t2(32768), t3(16384), t4(16384), t5(4096), t6(512),
+        explicit PhaseBufT(bool rg = false)
+            : use_rg(rg),
+              t0(65536), t1(65536), t2(32768), t3(16384), t4(16384), t5(4096), t6(512),
               t_oh(16384), t_oh2(4096), t_tmp0(USE_4D ? 4096 : 1), t_tmp1(USE_4D ? 8192 : 1),
+              t_oh_pe(rg ? 16384 : 1), t_oh_po(rg ? 16384 : 1),
+              t_oh2_pe(rg ? 4096 : 1), t_oh2_po(rg ? 4096 : 1),
               mix(64), sse(64) {}
 
         void reset_level() {
-            t_oh2.reset(4096);
+            if (!use_rg) t_oh2.reset(4096);
             if constexpr (USE_4D) { t_tmp0.reset(4096); t_tmp1.reset(8192); conv_t.reset(); }
         }
 
+        void save_rg(int ph) {
+            if (!use_rg) return;
+            if (ph == 3) {
+                for (int r = 0; r < 10; ++r) conv_oh_pe[r]  = conv_oh[r];
+                for (int r = 0; r < 8;  ++r) conv_ori_pe[r] = conv_ori[r];
+                t_oh_pe = t_oh; t_oh2_pe = t_oh2;
+                has_pe = true;
+            } else if (ph == 7) {
+                for (int r = 0; r < 10; ++r) conv_oh_po[r]  = conv_oh[r];
+                for (int r = 0; r < 8;  ++r) conv_ori_po[r] = conv_ori[r];
+                t_oh_po = t_oh; t_oh2_po = t_oh2;
+                has_po = true;
+            }
+        }
+
         void reset_phase(int ph, size_t M) {
+            bool is_e = (ph < 4);
+            bool have = use_rg && (is_e ? has_pe : has_po);
             if (ph == 0 || ph == 4) {
-                for (int r = 0; r < 10; ++r) conv_oh[r].reset();
+                if (have) {
+                    for (int r = 0; r < 10; ++r) {
+                        conv_oh[r] = is_e ? conv_oh_pe[r] : conv_oh_po[r];
+                        conv_oh[r].soft_warm(256);
+                    }
+                    for (int r = 0; r < 8; ++r) {
+                        conv_ori[r] = is_e ? conv_ori_pe[r] : conv_ori_po[r];
+                        conv_ori[r].soft_warm(256);
+                    }
+                } else {
+                    for (int r = 0; r < 10; ++r) conv_oh[r].reset();
+                    for (int r = 0; r < 8;  ++r) conv_ori[r].reset();
+                }
             } else {
                 for (int r = 0; r < 10; ++r) conv_oh[r].soft_warm(512);
+                if (use_rg) {
+                    for (int r = 0; r < 8; ++r) conv_ori[r].soft_warm(256);
+                } else {
+                    for (int r = 0; r < 8; ++r) conv_ori[r].reset();
+                }
             }
-            for (int r = 0; r < 8; ++r) conv_ori[r].reset();
             t0.reset(65536); t1.reset(65536); t2.reset(32768);
             t3.reset(16384); t4.reset(16384); t5.reset(4096); t6.reset(512);
-            t_oh.reset(16384);
-            if (ph == 0 || ph == 4) t_oh2.reset(4096);
-            else t_oh2.soft_decay(2);
+            if (use_rg) {
+                if (ph == 0 || ph == 4) {
+                    if (have) {
+                        t_oh  = is_e ? t_oh_pe  : t_oh_po;  t_oh.soft_decay(2);
+                        t_oh2 = is_e ? t_oh2_pe : t_oh2_po; t_oh2.soft_decay(2);
+                    } else {
+                        t_oh.reset(16384); t_oh2.reset(4096);
+                    }
+                } else {
+                    t_oh.soft_decay(2);
+                    t_oh2.soft_decay(2);
+                }
+            } else {
+                t_oh.reset(16384);
+                if (ph == 0 || ph == 4) t_oh2.reset(4096);
+                else t_oh2.soft_decay(2);
+            }
             if constexpr (USE_4D) {
                 if (ph == 0 || ph == 4) { conv_t.reset(); t_tmp0.reset(4096); t_tmp1.reset(8192); }
                 else { conv_t.soft_warm(512); t_tmp0.soft_decay(2); t_tmp1.soft_decay(2); }
@@ -938,15 +1250,17 @@ public:
                 buf.sse.update(sidx, bit, 6);
                 if (bit) dec_occ[i] |= (uint8_t)(1u << o);
             }
+            buf.save_rg(ph);
             coded_mask |= (uint8_t)(1u << o);
         }
     }
 
     static std::vector<uint8_t> encode_set(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
-                                           std::vector<uint32_t>* out_perm = nullptr) {
+                                           std::vector<uint32_t>* out_perm = nullptr,
+                                           bool use_rg = true) {
         if (out_perm) { out_perm->clear(); out_perm->reserve(n); }
         RangeEnc enc;
-        enc.enc_raw(MAGIC, 8);
+        enc.enc_raw(use_rg ? MAGIC_RG : MAGIC, 8);
         if (n == 0) {
             enc.enc_raw(0, 64); enc.enc_raw(0, 64); enc.enc_raw(0, 64);
             enc.enc_raw(0, 8);  enc.enc_raw(0, 8);  enc.enc_raw(0, 8);
@@ -1029,7 +1343,7 @@ public:
         std::vector<uint32_t> nxt_x, nxt_y, nxt_z, nxt_beg, nxt_end;
         std::vector<uint8_t> true_occ, dec_occ, is_single, was_idcm;
         std::vector<uint32_t> single_x, single_y, single_z, idcm_pt_idx, dummy_out;
-        PhaseBuf buf;
+        PhaseBuf buf(use_rg);
         BitEst idcm_flag[32];
         BitEst idcm_bit[3][16];
 
@@ -1106,7 +1420,9 @@ public:
         X.clear(); Y.clear(); Z.clear();
         if (len < 1) return false;
         RangeDec dec(data, len);
-        if (dec.dec_raw(8) != MAGIC) return false;
+        uint32_t magic = dec.dec_raw(8);
+        if (magic != MAGIC && magic != MAGIC_RG) return false;
+        const bool use_rg = (magic == MAGIC_RG);
         int64_t xmin = (int64_t)dec.dec_raw(64), ymin = (int64_t)dec.dec_raw(64), zmin = (int64_t)dec.dec_raw(64);
         int bx = (int)dec.dec_raw(8), by = (int)dec.dec_raw(8), bz = (int)dec.dec_raw(8);
         bool has_gcd = dec.dec_raw(1) != 0;
@@ -1123,7 +1439,7 @@ public:
         std::vector<uint32_t> cur_x{0}, cur_y{0}, cur_z{0}, nxt_x, nxt_y, nxt_z;
         std::vector<uint32_t> idcm_x, idcm_y, idcm_z, dummy_u;
         std::vector<uint8_t> dummy_occ, dec_occ, was_idcm;
-        PhaseBuf buf;
+        PhaseBuf buf(use_rg);
         BitEst idcm_flag[32];
         BitEst idcm_bit[3][16];
 
@@ -1179,21 +1495,24 @@ public:
         const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n,
         const int64_t* prevX, const int64_t* prevY, const int64_t* prevZ, size_t n_prev,
         const int32_t R_q16[9], const int32_t t_mm[3],
-        std::vector<uint32_t>* out_perm = nullptr)
+        std::vector<uint32_t>* out_perm = nullptr,
+        bool use_rg = true,
+        const BlockFlow4D* block_flow = nullptr)
     {
         if (!prevX || n_prev == 0) {
-            auto inner = encode_set(X, Y, Z, n, out_perm);
+            auto inner = encode_set(X, Y, Z, n, out_perm, use_rg);
             std::vector<uint8_t> out;
             out.reserve(1 + inner.size());
             out.push_back(0u);
             out.insert(out.end(), inner.begin(), inner.end());
             return out;
         }
+        const bool use_ot = (block_flow != nullptr && !block_flow->moved_bits.empty());
         if (out_perm) { out_perm->clear(); out_perm->reserve(n); }
         RangeEnc enc;
         auto enc_u32 = [&](uint32_t v) { enc.enc_raw(v & 0xFFFFu, 16); enc.enc_raw(v >> 16, 16); };
         auto enc_u64 = [&](uint64_t v) { enc_u32((uint32_t)v); enc_u32((uint32_t)(v >> 32)); };
-        enc.enc_raw(MAGIC, 8);
+        enc.enc_raw(use_rg ? MAGIC_RG : MAGIC, 8);
         enc_u32((uint32_t)n);
         if (n == 0) {
             auto b = enc.finish();
@@ -1236,6 +1555,7 @@ public:
         if (has_gcd) { enc_u64(gx); enc_u64(gy); enc_u64(gz); }
         for (int i = 0; i < 9; ++i) enc_u32((uint32_t)R_q16[i]);
         for (int i = 0; i < 3; ++i) enc_u32((uint32_t)t_mm[i]);
+        if (use_ot) block_flow->encode_to(enc);
 
         if (max_b == 0) {
             if (out_perm) for (size_t i = 0; i < n; ++i) out_perm->push_back((uint32_t)i);
@@ -1278,11 +1598,12 @@ public:
         enc.enc_raw(has_dups ? 1u : 0u, 1);
 
         Oct4DRefPyramid ref4d = Oct4DRefPyramid::build_from_warped(
-            prevX, prevY, prevZ, n_prev, R_q16, t_mm, xmin, ymin, zmin, gx, gy, gz, bx, by, bz);
+            prevX, prevY, prevZ, n_prev, R_q16, t_mm, xmin, ymin, zmin, gx, gy, gz, bx, by, bz,
+            use_ot ? block_flow : nullptr);
 
         std::vector<uint32_t> cur_x{0}, cur_y{0}, cur_z{0}, cur_beg{0}, cur_end{(uint32_t)pts.size()};
         std::vector<uint32_t> nxt_x, nxt_y, nxt_z, nxt_beg, nxt_end, dummy_out, idcm_pt_idx;
-        PhaseBufT<true> buf;
+        PhaseBufT<true> buf(use_rg);
         BitEst idcm_flag[32], idcm_bit[3][16];
 
         for (int d = max_b - 1; d >= 0; --d) {
@@ -1347,7 +1668,7 @@ public:
                 for (uint32_t k = 0; k < pts[pi].cnt; ++k) out_perm->push_back(orig_idx[pts[pi].orig_beg + k]);
         }
         auto b = enc.finish();
-        std::vector<uint8_t> out{1u};
+        std::vector<uint8_t> out{static_cast<uint8_t>(use_ot ? 2u : 1u)};
         out.insert(out.end(), b.begin(), b.end());
         return out;
     }
@@ -1358,7 +1679,10 @@ public:
         std::vector<int64_t>& X, std::vector<int64_t>& Y, std::vector<int64_t>& Z)
     {
         if (len < 1) return false;
-        if (data[0] == 0u) return decode_set(data + 1, len - 1, X, Y, Z);
+        uint8_t mode = data[0];
+        if (mode == 0u) return decode_set(data + 1, len - 1, X, Y, Z);
+        if (mode != 1u && mode != 2u) return false;
+        const bool use_ot = (mode == 2u);
         RangeDec dec(data + 1, len - 1);
         auto dec_u32 = [&]() -> uint32_t {
             uint32_t lo = dec.dec_raw(16); uint32_t hi = dec.dec_raw(16);
@@ -1368,7 +1692,9 @@ public:
             uint64_t lo = dec_u32(); uint64_t hi = dec_u32();
             return lo | (hi << 32);
         };
-        if (dec.dec_raw(8) != MAGIC) return false;
+        uint32_t magic = dec.dec_raw(8);
+        if (magic != MAGIC && magic != MAGIC_RG) return false;
+        const bool use_rg = (magic == MAGIC_RG);
         uint32_t n = dec_u32();
         X.clear(); Y.clear(); Z.clear();
         X.reserve(n); Y.reserve(n); Z.reserve(n);
@@ -1383,17 +1709,20 @@ public:
         int32_t R_q16[9]{}, t_mm[3]{};
         for (int i = 0; i < 9; ++i) R_q16[i] = (int32_t)dec_u32();
         for (int i = 0; i < 3; ++i) t_mm[i]  = (int32_t)dec_u32();
+        BlockFlow4D bf;
+        if (use_ot) bf.decode_from(dec);
 
         if (max_b == 0) { X.assign(n, xmin); Y.assign(n, ymin); Z.assign(n, zmin); return true; }
         bool has_dups = (dec.dec_raw(1) != 0);
 
         Oct4DRefPyramid ref4d = Oct4DRefPyramid::build_from_warped(
-            prevX, prevY, prevZ, n_prev, R_q16, t_mm, xmin, ymin, zmin, gx, gy, gz, bx, by, bz);
+            prevX, prevY, prevZ, n_prev, R_q16, t_mm, xmin, ymin, zmin, gx, gy, gz, bx, by, bz,
+            use_ot ? &bf : nullptr);
 
         std::vector<uint32_t> cur_x{0}, cur_y{0}, cur_z{0}, nxt_x, nxt_y, nxt_z;
         std::vector<uint32_t> idcm_x, idcm_y, idcm_z, empty_u32;
         std::vector<uint8_t> empty_u8;
-        PhaseBufT<true> buf;
+        PhaseBufT<true> buf(use_rg);
         BitEst idcm_flag[32], idcm_bit[3][16];
 
         for (int d = max_b - 1; d >= 0; --d) {

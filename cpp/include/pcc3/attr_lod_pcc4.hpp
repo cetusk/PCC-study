@@ -890,6 +890,37 @@ public:
     static constexpr int8_t AXIS2_6[6][3] = {
         {2,0,0},{-2,0,0},{0,2,0},{0,-2,0},{0,0,2},{0,0,-2}
     };
+    // PCC6 Track 3: DEC 4-cycle plaquette face pairs for each of the 12 edge directions (A_NB26[6..17])
+    static constexpr int8_t PLAQ_FACES[12][2] = {
+        {0,2},{0,3},{1,2},{1,3},
+        {0,4},{0,5},{1,4},{1,5},
+        {2,4},{2,5},{3,4},{3,5}
+    };
+
+    // Fast deterministic manifold density test (<1 ms, pure integer) to gate DEC Coons-Plaquette
+    static bool is_dense_manifold(const int64_t* X, const int64_t* Y, const int64_t* Z, size_t n) {
+        if (n < 64) return false;
+        int64_t xmin = X[0], ymin = Y[0], zmin = Z[0];
+        for (size_t i = 1; i < n; ++i) {
+            if (X[i] < xmin) xmin = X[i];
+            if (Y[i] < ymin) ymin = Y[i];
+            if (Z[i] < zmin) zmin = Z[i];
+        }
+        AttrPtGrid2 g_check;
+        g_check.reset(n);
+        for (size_t i = 0; i < n; ++i) g_check.insert(X[i] - xmin, Y[i] - ymin, Z[i] - zmin, (int32_t)i);
+        size_t dense_hits = 0, samples = 0, sample_step = std::max<size_t>(1, n / 4096);
+        for (size_t i = 0; i < n; i += sample_step) {
+            ++samples;
+            int64_t ux = X[i] - xmin, uy = Y[i] - ymin, uz = Z[i] - zmin;
+            for (int k = 0; k < 6; ++k) {
+                if (g_check.find1(ux + LodCheckerboardRgbV3::A_NB26[k][0],
+                                  uy + LodCheckerboardRgbV3::A_NB26[k][1],
+                                  uz + LodCheckerboardRgbV3::A_NB26[k][2]) >= 0) { ++dense_hits; break; }
+            }
+        }
+        return (dense_hits * 10 >= samples * 6);
+    }
 
     static inline int spread_bin(int64_t sp) {
         if (sp <= 0)   return 0;
@@ -950,7 +981,7 @@ public:
         return -1;
     }
 
-    template <typename Coder, bool IS_ENC>
+    template <typename Coder, bool IS_ENC, bool USE_COONS = false>
     static void process(Coder& rc,
                         const int64_t* X, const int64_t* Y, const int64_t* Z,
                         const int64_t* Rin, const int64_t* Gin, const int64_t* Bin,
@@ -1050,7 +1081,8 @@ public:
         for (int s = 1; s < N_SCALES; ++s) grids[s].reset(std::min<size_t>(n, 8192));
 
         BoundedAttrCoder codY, codCg, codCo;
-        SignedAffineBlend<6> sblendY, sblendCg, sblendCo;
+        static constexpr int N_BLEND = USE_COONS ? 7 : 6;
+        SignedAffineBlend<N_BLEND> sblendY, sblendCg, sblendCo;
 
         AttrKt copy_flag_kt, copy_idx_kt;
         if (use_3dlz_copy) {
@@ -1065,8 +1097,13 @@ public:
         struct Nb { int32_t id; int32_t d2; int8_t dir; };
         Nb nbs[64];
 
+        int32_t face_ids[6], edge_ids[12];
         auto find_neighbors = [&](uint32_t idx, int cur_shift) -> int {
             int64_t ux = X[idx] - xmin, uy = Y[idx] - ymin, uz = Z[idx] - zmin;
+            if constexpr (USE_COONS) {
+                for (int k = 0; k < 6; ++k) face_ids[k] = -1;
+                for (int k = 0; k < 12; ++k) edge_ids[k] = -1;
+            }
             int cnt = 0;
             if (cur_shift == 0) {
                 int32_t dup = grids[0].find1(ux, uy, uz);
@@ -1075,13 +1112,13 @@ public:
                     int32_t j = grids[0].find1(ux + LodCheckerboardRgbV3::A_NB26[k][0],
                                                uy + LodCheckerboardRgbV3::A_NB26[k][1],
                                                uz + LodCheckerboardRgbV3::A_NB26[k][2]);
-                    if (j >= 0) nbs[cnt++] = {j, 1, (int8_t)k};
+                    if (j >= 0) { if constexpr (USE_COONS) face_ids[k] = j; nbs[cnt++] = {j, 1, (int8_t)k}; }
                 }
                 for (int k = 6; k < 18; ++k) {
                     int32_t j = grids[0].find1(ux + LodCheckerboardRgbV3::A_NB26[k][0],
                                                uy + LodCheckerboardRgbV3::A_NB26[k][1],
                                                uz + LodCheckerboardRgbV3::A_NB26[k][2]);
-                    if (j >= 0) nbs[cnt++] = {j, 2, -1};
+                    if (j >= 0) { if constexpr (USE_COONS) edge_ids[k - 6] = j; nbs[cnt++] = {j, 2, -1}; }
                 }
                 if (cnt < 6) {
                     for (int k = 18; k < 26; ++k) {
@@ -1262,7 +1299,34 @@ public:
                     for (int k = 0; k < 6; ++k) if (faceY[k] >= 0 && ax2_Y[k] >= 0) { rs += (2 * faceY[k] - ax2_Y[k]); ++rc_n; }
                     if (rc_n > 0) rayY_q4 = div_q4(rs, rc_n);
                 }
-                int64_t spY_arr[6] = {pY_q4[1], pY_q4[2], pY_q4[3], outY_q4, biharmY_q4, rayY_q4};
+                int64_t coonsY_q4 = pY_q4[0], coonsCg_q4 = f1Cg_q4, coonsCo_q4 = f1Co_q4;
+                if constexpr (USE_COONS) {
+                    if (L.shift == 0 && is_dense_surface && ncnt >= 3) {
+                        int64_t cYn = 0, cCgn = 0, cCon = 0, cD = 0;
+                        for (int e = 0; e < 12; ++e) {
+                            int32_t jd = edge_ids[e];
+                            int32_t ja = face_ids[PLAQ_FACES[e][0]];
+                            int32_t jb = face_ids[PLAQ_FACES[e][1]];
+                            if (jd < 0 || ja < 0 || jb < 0) continue;
+                            int64_t ya = decY[ja], yb = decY[jb], yd = decY[jd];
+                            int64_t py = ya + yb - yd;
+                            int64_t mn = std::min(ya, yb), mx = std::max(ya, yb);
+                            int64_t py_med = (yd >= mx) ? mn : ((yd <= mn) ? mx : py);
+                            int64_t flat = std::abs(ya - yd) + std::abs(yb - yd);
+                            int64_t w = 256LL / (4 + flat);
+                            if (w < 1) w = 1;
+                            cYn  += w * ((py + py_med) << 3);
+                            cCgn += w * ((decCg[ja] + decCg[jb] - decCg[jd]) << 4);
+                            cCon += w * ((decCo[ja] + decCo[jb] - decCo[jd]) << 4);
+                            cD   += w;
+                        }
+                        if (cD > 0) { coonsY_q4 = cYn / cD; coonsCg_q4 = cCgn / cD; coonsCo_q4 = cCon / cD; }
+                    }
+                }
+                int64_t spY_arr[N_BLEND];
+                spY_arr[0] = pY_q4[1]; spY_arr[1] = pY_q4[2]; spY_arr[2] = pY_q4[3];
+                spY_arr[3] = outY_q4;  spY_arr[4] = biharmY_q4; spY_arr[5] = rayY_q4;
+                if constexpr (USE_COONS) spY_arr[6] = coonsY_q4;
                 int sregY = (lod_ctx << 3) | (sigY_ctx >> 1);
                 int64_t predY = std::clamp<int64_t>(sblendY.predict_q4(sregY, pY_q4[0], spY_arr, fracY), 0, 255);
 
@@ -1366,7 +1430,10 @@ public:
                     int64_t cg_lo, cg_hi; LodCheckerboardRgbV3::cg_bounds(recY, cg_lo, cg_hi);
                     int64_t outCg_q4 = (outN > 0) ? div_q4(outCg_sum, outN) : f1Cg_q4;
                     int64_t biharmCg_q4 = f1Cg_q4 + ((f1Cg_q4 - outCg_q4) >> 2);
-                    int64_t spCg_arr[6] = {pCg_q4[1], pCg_q4[2], pCg_q4[3], outCg_q4, biharmCg_q4, f1Cg_q4};
+                    int64_t spCg_arr[N_BLEND];
+                    spCg_arr[0] = pCg_q4[1]; spCg_arr[1] = pCg_q4[2]; spCg_arr[2] = pCg_q4[3];
+                    spCg_arr[3] = outCg_q4;  spCg_arr[4] = biharmCg_q4; spCg_arr[5] = f1Cg_q4;
+                    if constexpr (USE_COONS) spCg_arr[6] = coonsCg_q4;
                     int sregCg = (lod_ctx << 3) | (sigCg_ctx >> 1);
                     int64_t predCg = std::clamp<int64_t>(sblendCg.predict_q4(sregCg, pCg_q4[0], spCg_arr, fracCg), cg_lo, cg_hi);
                     int skewCg = (eY > 2) ? 2 : ((eY < -2) ? 0 : 1);
@@ -1424,7 +1491,10 @@ public:
                     int64_t co_lo, co_hi; LodCheckerboardRgbV3::co_bounds(t_val, co_lo, co_hi);
                     int64_t outCo_q4 = (outN > 0) ? div_q4(outCo_sum, outN) : f1Co_q4;
                     int64_t biharmCo_q4 = f1Co_q4 + ((f1Co_q4 - outCo_q4) >> 2);
-                    int64_t spCo_arr[6] = {pCo_q4[1], pCo_q4[2], pCo_q4[3], outCo_q4, biharmCo_q4, f1Co_q4};
+                    int64_t spCo_arr[N_BLEND];
+                    spCo_arr[0] = pCo_q4[1]; spCo_arr[1] = pCo_q4[2]; spCo_arr[2] = pCo_q4[3];
+                    spCo_arr[3] = outCo_q4;  spCo_arr[4] = biharmCo_q4; spCo_arr[5] = f1Co_q4;
+                    if constexpr (USE_COONS) spCo_arr[6] = coonsCo_q4;
                     int sregCo = (lod_ctx << 3) | (sigCo_ctx >> 1);
                     int64_t predCo = std::clamp<int64_t>(sblendCo.predict_q4(sregCo, pCo_q4[0], spCo_arr, fracCo), co_lo, co_hi);
                     int skewCo = (eCg > 2) ? 2 : ((eCg < -2) ? 0 : 1);
