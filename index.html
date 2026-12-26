@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PCC-study · PCC4 WebAssembly 圧縮・復元＆再現性検証ラボ</title>
+  <title>PCC-study · PCC7 WebAssembly 圧縮・復元＆再現性検証ラボ</title>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <span class="brand-badge">PCC6 · WASM</span>
+        <span class="brand-badge">PCC7 · WASM</span>
         <div>
           <h1>PCC-study — 点群可逆圧縮・再現性検証ラボ</h1>
           <p class="brand-sub">Pure-Integer Deterministic C++17 Codec in WebAssembly · 外部重みゼロ · CPU / CUDA / WASM SHA-256 完全一致</p>
@@ -18,6 +18,7 @@
       </div>
       <nav class="nav-links">
         <a class="nav-pill" href="https://github.com/cetusk/PCC-study" target="_blank" rel="noopener">GitHub Repo</a>
+        <a class="nav-pill" href="./paper/pcc7.pdf" target="_blank" rel="noopener">Paper: PCC7 (PDF)</a>
         <a class="nav-pill" href="./paper/pcc6.pdf" target="_blank" rel="noopener">Paper: PCC6 (PDF)</a>
         <a class="nav-pill" href="./paper/pcc5.pdf" target="_blank" rel="noopener">Paper: PCC5 (PDF)</a>
         <a class="nav-pill" href="./paper/pcc4.pdf" target="_blank" rel="noopener">Paper: PCC4 (PDF)</a>
@@ -84,7 +85,7 @@
         <div class="opt-row">
           <label for="chk-orderfree">
             <span><code>--order-free</code>（順序破棄・マルチセット完全可逆）</span>
-            <small>ON で PCC6 (OctRG くりこみ群 + DEC Coons-Biharmonic LoD-V5 + 3D-LZ) または Track C (OctGPU+RgbLodGPU) を使用</small>
+            <small>ON で PCC7 (OctRG くりこみ群 + 3-Ring 空間 ARMA + Joint-Coons + 3D-LZ) または Track C GPU (OctGPU + PCC7-RgbLodGPU) を使用</small>
           </label>
           <input id="chk-orderfree" type="checkbox">
         </div>
