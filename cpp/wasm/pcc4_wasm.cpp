@@ -457,9 +457,9 @@ static bool write_restored_frame(const pcc::Frame& fr, const std::string& ext,
 
 static std::string detect_engine_label(const pcc::Frame& fr, const pcc3::PackOptions& opts) {
     if (opts.order_free) {
-        if (opts.gpu_profile) return "PCC4 Track C (OctGPU S3 + RgbLodGPU 256-st rANS)";
+        if (opts.gpu_profile) return "PCC7 Track C GPU (OctGPU S3 + RgbLodGPU-P7 3D-LZ+ARMA+Ridge)";
         if (opts.fast_profile) return "PCC3 v4 Fast (Octree-Mix + Morton)";
-        return "PCC6 (OctRG 48-way O_h + DEC Coons-Biharmonic LoD-V5 + 3D-LZ)";
+        return "PCC7 (OctRG 48-way O_h + 3-Ring ARMA + Joint-Coons + 3D-LZ)";
     }
     if (fr.source_kind == "kitti") {
         if (opts.gpu_profile) return "PCC4 Track A GPU (SensorLattice 2-Wave rANS)";

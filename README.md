@@ -1,16 +1,16 @@
-# PCC-study — 3D/4D 点群の完全可逆・決定論的圧縮の研究と実装（PCC3–PCC6）
+# PCC-study — 3D/4D 点群の完全可逆・決定論的圧縮の研究と実装（PCC3–PCC7）
 
-実運用データ（航空 LiDAR・車載回転 LiDAR・地上型 TLS・RGB/法線スタジオ点群・動的 4D LiDAR）を対象に、
-「どこにビットが使われているか」を実測し、外部学習重みゼロ・復号時 `libm` ゼロ・クロス ISA／CPU↔CUDA↔WASM32 で SHA-256 完全一致する完全可逆・決定論的点群符号器（**`pcc3` 容器＋PCC3–PCC6 エンジン群**）と、
-研究成果をまとめた **論文 8 本** を置いている。
+実運用データ（航空 LiDAR・車載回転 LiDAR・地上型 TLS・RGB/法線スタジオ点群・動的 4D LiDAR／動的 4D カラー点群）を対象に、
+「どこにビットが使われているか」を実測し、外部学習重みゼロ・復号時 `libm` ゼロ・クロス ISA／CPU↔CUDA↔WASM32 で SHA-256 完全一致する完全可逆・決定論的点群符号器（**`pcc3` 容器＋PCC3–PCC7 エンジン群**）と、
+研究成果をまとめた **論文 9 本** を置いている。
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
 
-> **ブラウザ版 圧縮・復元＆再現性検証ラボ（GitHub Pages / WebAssembly）**: [https://cetusk.github.io/PCC-study/](https://cetusk.github.io/PCC-study/) — 実際の C++17 `PCC3–PCC6` コーデックを WebAssembly にコンパイルし、`.ply` / KITTI `.bin` / 非圧縮 `.las` / `.pcc3` のローカル圧縮・復元・3D プレビュー・SHA-256 ビット完全一致照合（WASM32 == x86-64 == CUDA）をブラウザ内で完結して検証できます。
+> **ブラウザ版 圧縮・復元＆再現性検証ラボ（GitHub Pages / WebAssembly）**: [https://cetusk.github.io/PCC-study/](https://cetusk.github.io/PCC-study/) — 実際の C++17 `PCC3–PCC7` コーデックを WebAssembly にコンパイルし、`.ply` / KITTI `.bin` / 非圧縮 `.las` / `.pcc3` のローカル圧縮・復元・3D プレビュー・SHA-256 ビット完全一致照合（WASM32 == x86-64 == CUDA）をブラウザ内で完結して検証できます。
 
 ---
 
-## 論文（時系列順・全 8 本）
+## 論文（時系列順・全 9 本）
 
 | 時期 | 論文 | 内容 |
 |---|---|---|
@@ -21,28 +21,42 @@
 | 2026-12 | [Breaking the Serial Entropy Wall: Pure-Integer Deterministic GPU Acceleration for Point Cloud Compression](paper/pcc3_gpu.pdf) | **PCC3 GPU（Tier 1–3）**: 直列レンジ符号のワープ発散壁の実証（Tier 1）・物理因果 DAG レジスタ予測＋128 レーン 11-bit Warp-Interleaved rANS と CLI 統合（`--profile gpu`, CPU↔CUDA SHA-256 完全一致, Tier 2）・100% GPU 並列 Order-Free 八分木（`MW-PNC`＋`GPU-IDCM`, Tier 3）の理論証明と Tesla T4 全実測 |
 | 2026-12 | [PCC4: Breaking the Sensor, Neural, GPU, and Temporal Walls in Pure-Integer Deterministic Lossless Point Cloud Compression](paper/pcc4.pdf) | **PCC4（Tracks A–D）**: Track A（`SensorLattice` ブラインド順序保存 KITTI `−26.44%` / T4 `145 Hz`）・Track B（`OctV6+LoD-V3` 8iVFB 幾何 `0.6367 bpp` / G-PCC 7/7 勝利）・Track C（`OctGPU+RgbLodGPU` 双方向 T4 符号化 `14.1–21.4×` ＆ 復号 `12.6–13.2M pts/s`, CPU↔CUDA SHA-256 一致）・Track D（`Oct4D` 動的 4D KITTI `−6.42%/−6.43%` ＆ ローリングシャッター飽和限界の物理的解明） |
 | 2026-12 | [PCC5: Breaking Human-Intuitive Priors in Pure-Integer Deterministic Lossless Point Cloud Compression](paper/pcc5.pdf) | **PCC5（全 7 頁）**: 非負凸包補間（$w_j \ge 0$）と連続場残差前提を打破する符号付き 24-knight 3D 重調和フィルタ（`SignedAffineBlend<6>`）・純整数 2×2 `CfL-3D`・`<2 ms` Morton プローブ付き 1-bit MDL `3D-LZ Cap-6`（`CM_RGB_LOD_P5`）。8iVFB `8.165 bpp`（`−11.18%`）・`dancer` `6.616`（`−21.04%`）・`ScanNet` `8.042`（`−43.05%`・RGB `−55.30%`）・`SensatUrban` `14.013`（`−9.18%`）。Macro-SDF 幾何・非局所 3D-IBC 位相エイリアシング等の棄却仮説も完全解剖 |
-| 2026-12 | [PCC6: Beyond Point-Set Representations --- Six Mathematical Paradigms for Pure-Integer Deterministic Lossless Point Cloud Compression](paper/pcc6.pdf) | **PCC6（全 6 頁・最新）**: 「点群＝点の集合」の枠を超えた 6 つの非・点群数学パラダイムを C++17 実符号化で全検証。(1) **実空間くりこみ群（`RG-Flow`, `OC6`）**で追加コストゼロのまま 10/10 幾何全勝（8iVFB 幾何 **`0.6272 bpp`** で CVPR'25 ニューラル `RENO` `0.630` を外部重みゼロで突破、KITTI 1cm **`−0.1232 bpp`**）、(2) **測度論・非剛体ブロック最適輸送（`BlockOT-4D`）**＋`RG-Flow` で 4D KITTI 全 4 解像度（10cm〜1cm）を **G-PCC v23 に 4/4 完全制覇**、(3) **離散外微分（DEC）ゼロ回転 4-cycle Coons プラケット（`CM_RGB_LOD_P6`）**で静止カラー 7/7 全件更新（8iVFB **`8.149 bpp` / `−11.36%`**・`ScanNet` **`8.031` / `−43.12%`**）。デジタル位相幾何（99%飽和）・2D Monge アトラス（敗北）・大域平面/$d_H$（冗長）・45°非架橋測地線色差逆転の正直な解析も収録 |
+| 2026-12 | [PCC6: Beyond Point-Set Representations --- Six Mathematical Paradigms for Pure-Integer Deterministic Lossless Point Cloud Compression](paper/pcc6.pdf) | **PCC6（全 6 頁）**: 「点群＝点の集合」の枠を超えた 6 つの非・点群数学パラダイムを C++17 実符号化で全検証。(1) **実空間くりこみ群（`RG-Flow`, `OC6`）**で追加コストゼロのまま 10/10 幾何全勝（8iVFB 幾何 **`0.6272 bpp`** で CVPR'25 ニューラル `RENO` `0.630` を外部重みゼロで突破、KITTI 1cm **`−0.1232 bpp`**）、(2) **測度論・非剛体ブロック最適輸送（`BlockOT-4D`）**＋`RG-Flow` で 4D KITTI 全 4 解像度（10cm〜1cm）を **G-PCC v23 に 4/4 完全制覇**、(3) **離散外微分（DEC）ゼロ回転 4-cycle Coons プラケット（`CM_RGB_LOD_P6`）**で静止カラー 7/7 全件更新（8iVFB **`8.149 bpp` / `−11.36%`**・`ScanNet` **`8.031` / `−43.12%`**）。デジタル位相幾何（99%飽和）・2D Monge アトラス（敗北）・大域平面/$d_H$（冗長）・45°非架橋測地線色差逆転の正直な解析も収録 |
+| 2026-12 | [PCC7: Causal 3D Spatial ARMA, Temporal-Difference Field Coding, and Parallel Integer GPU Acceleration for Lossless Point Cloud Compression](paper/pcc7.pdf) | **PCC7（最新）**: (1) **3-Ring 因果 3D 空間 ARMA（`CM_RGB_LOD_P7`）**＋密多様体ゲート Joint-Coons＋不一致度／符号イノベーション／2-expert 仮数混合で静止カラー 7/7 全勝更新（8iVFB RGB **`7.4369 bpp` (`−0.0811` vs PCC6)**、合計 **`8.0674 bpp` (`−12.25%` vs G-PCC)**、`loot` **`5.9919 bpp`** で 6.00 bpp 突破）、(2) **CUDA GPU 並列 RGB 刷新（`RgbLodGpuPcc7`, `CM_GPU_RGB_LOD_P7`）**で GPU 並列 3D-LZ Cap-6＋CUB 圧縮＋並列 3D ARMA＋純 `int64_t` 7×7 Ridge により 7 点群 GPU RGB 平均 **`7.9476 bpp` (`−0.8253` vs PCC4-GPU, `−12.52%` vs G-PCC)**・ScanNet **`−3.833 bpp`**・T4 **10.0–14.9 M pts/s** で **7/7 G-PCC 制覇**、(3) **4D 動的カラー（`dyn_color_4d.hpp`）**で `BlockOT-4D`＋`Temporal-Coons`＋時間差分場スプレッド `sp_td`＋1-bit 位相エイリアシングゲートにより 8iVFB v2 全 32 フレーム完全可逆（`soldier` **−6.56%**・`longdress` 回帰 0%）。6-way SHA-256 完全一致（GCC/Clang × x86-64/native ≡ CUDA ≡ WASM32）＆棄却仮説の定量解析も収録 |
 
 ---
 
-## 主な結果（2026-12-25 最新）
+## 主な結果（2026-12-26 最新）
 
-すべての数値は **ヘッダ・コンテナ・メタデータまで完全保存したうえでの実測値** である（GCC 13.3 / Clang 18.1 / Emscripten LLVM, `-O3 -march=x86-64 -fwrapv -ffp-contract=off`、外部学習重みゼロ・復号時 `libm` ゼロ）。
+すべての数値は **ヘッダ・コンテナ・メタデータまで完全保存したうえでの実測値** である（GCC 13.3 / Clang 18.1 / NVCC 13.0 / Emscripten LLVM, `-O3 -march=x86-64 -fwrapv -ffp-contract=off`、外部学習重みゼロ・復号時 `libm` ゼロ）。
 
-### 1. 静止カラー 3D 点群（`--order-free`, PCC6 統合版 vs 公式 MPEG G-PCC `tmc13 v23.0-rc2` CTC）
+### 1. 静止カラー 3D 点群（`--order-free`, PCC7-Max & PCC7-GPU vs 公式 MPEG G-PCC `tmc13 v23.0-rc2` CTC）
 
-`OctRG`（実空間くりこみ群クロススケール継承, `OC6`）＋ `LodCheckerboardRgbV4/V5`（符号付き 24-knight 3D 重調和フィルタ＋DEC 4-cycle Coons プラケット＋2×2 `CfL-3D`＋MDL ゲート `3D-LZ Cap-6`, `CM_RGB_LOD_P6`/`P5`）によるエンドツーエンド `.pcc3` コンテナ実測。全 7 データで **PCC5 超え・G-PCC 撃破・`7/7` マルチセット完全一致・`x86-64 == native` SHA-256 完全一致**（8iVFB 幾何単体平均 **`0.6272 bpp`**・容器込み **`0.6274 bpp`** で CVPR'25 ニューラル `RENO` `0.630 bpp` を外部重み・GPU ゼロで突破）。
+`OctRG`（`OC6`）＋ `LodCheckerboardRgbV5`（3-Ring 因果 3D 空間 ARMA＋密多様体ゲート Joint-Coons＋24-knight 辺認識重調和＋`BoundedAttrCoderP7`＋MDL ゲート `3D-LZ Cap-6`, `CM_RGB_LOD_P7`）、および GPU プロファイル `OctGPU`＋`RgbLodGpuPcc7`（GPU 並列 3D-LZ Cap-6＋並列 ARMA＋純 `int64_t` Per-Wave Ridge, `CM_GPU_RGB_LOD_P7`）によるエンドツーエンド `.pcc3` コンテナ実測（詳細: [docs/pcc7_arma_4d_gpu.md](docs/pcc7_arma_4d_gpu.md)）。全 7 データで **PCC6 超え・G-PCC 7/7 撃破（CPU & GPU 双方）・`7/7` マルチセット完全一致・6-way SHA-256 完全一致**。
 
-| データセット | G-PCC `v23` | `PCC4` | `PCC5` | **PCC6 幾何** | **PCC6 RGB** | **PCC6 合計** | vs PCC5 | **vs G-PCC** |
+| データセット | G-PCC `v23` | `PCC6` 計 | **PCC7 幾何** | **PCC7 RGB** | **PCC7 合計** | vs PCC6 RGB | **vs G-PCC** | **PCC7-GPU 計** *(T4 RGB)* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `longdress_10` | 12.299 | 11.130 | 10.859 | 0.6201 | 10.2204 | **10.844** | −0.015 | **−11.83%** |
-| `loot_10` | 6.769 | 6.204 | 6.077 | 0.5810 | 5.4796 | **6.065** | −0.013 | **−10.41%** |
-| `redandblack_10` | 10.032 | 9.113 | 8.958 | 0.6964 | 8.2434 | **8.944** | −0.014 | **−10.84%** |
-| `soldier_10` | 7.673 | 6.908 | 6.757 | 0.6121 | 6.1285 | **6.744** | −0.013 | **−12.11%** |
-| **8iVFB v2 平均** | **9.193** | **8.339** | **8.165** | **0.6274** | **7.5180** | **8.149** | **−0.016** | **−11.36%** |
-| `dancer_11` (2.59M, CTC) | 8.379 | 7.348 | 6.616 | 0.5047 | 6.1013 | **6.608** | −0.008 | **−21.14%** |
-| `scannet_033` | 14.120 | 12.299 | 8.042 | 3.3105 | 4.7153 | **8.031** | −0.011 | **−43.12%** |
-| `sensat_040` | 15.430 | 14.071 | 14.013 | 3.4787 | 10.5243 | **14.008** | −0.005 | **−9.22%** |
+| `longdress_10` | 12.299 | 10.844 | 0.6201 | **10.1350** | **10.7582** | −0.0854 | **−12.53%** | **11.4328** *(14.3 M/s)* |
+| `loot_10` | 6.769 | 6.065 | 0.5810 | **5.4076** | **5.9919** | −0.0720 | **−11.48%** | **6.6305** *(14.8 M/s)* |
+| `redandblack_10` | 10.032 | 8.944 | 0.6964 | **8.1663** | **8.8663** | −0.0771 | **−11.62%** | **9.5302** *(12.0 M/s)* |
+| `soldier_10` | 7.673 | 6.744 | 0.6121 | **6.0387** | **6.6533** | −0.0898 | **−13.29%** | **7.2932** *(13.6 M/s)* |
+| **8iVFB v2 平均** | **9.193** | **8.149** | **0.6274** | **7.4369** | **8.0674** | **−0.0811** | **−12.25%** | **8.7217** *(−5.13%)* |
+| `dancer_11` (2.59M) | 8.379 | 6.608 | 0.4859 | **6.0704** | **6.5574** | −0.0179 | **−21.74%** | **7.2050** *(14.9 M/s)* |
+| `scannet_033` | 14.120 | 8.031 | 3.3105 | **4.7056** | **8.0207** | −0.0097 | **−43.20%** | **10.2501** *(14.1 M/s)* |
+| `sensat_040` | 15.430 | 14.008 | 3.4787 | **10.4948** | **13.9775** | −0.0295 | **−9.41%** | **15.1966** *(10.0 M/s)* |
+| **7 点群平均** | **10.672** | **8.749** | **1.3978** | **7.2883** | **8.6893** | **−0.0545** | **−18.58%** | **9.6483** *(−9.59%)* |
+
+### 1b. 動的 4D カラー点群（8iVFB v2 4 系列 × 8 フレーム = 32 フレーム, `dyn_color_4d.hpp`）
+
+$32^3$ ブロック体積最適輸送（`BlockOT-4D`）＋ `OctRG-4D` ＋ `Temporal-Coons` ＋ **時間差分場スプレッド（`sp_td`）**＋ 1-bit 時間整合ゲートにより、32/32 フレーム完全可逆・`gcc x86-64 ≡ clang native` ビット一致（`353b89b27eec7f90`）。
+
+| 系列 (1I + 7P) | Intra 幾何 | Intra RGB | Intra 計 | 4D 幾何 | 4D RGB | **4D 合計** | 幾何削減 | **合計削減** | OT 重複 / tMAD | ゲート |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `soldier` | 0.6438 | 6.3554 | 6.9993 | 0.5932 | 5.9468 | **6.5399** | −7.87% | **−6.56%** | 75.5% / 3.43 | 7/7 |
+| `loot` | 0.6577 | 5.5325 | 6.1902 | 0.6494 | 5.5008 | **6.1502** | −1.26% | **−0.65%** | 60.3% / 4.13 | 7/7 |
+| `redandblack` | 0.8901 | 8.2218 | 9.1119 | 0.8865 | 8.2053 | **9.0918** | −0.40% | **−0.22%** | 44.9% / 4.63 | 7/7 |
+| `longdress` | 0.6869 | 10.1358 | 10.8228 | 0.6869 | 10.1361 | **10.8230** | −0.00% | +0.00% | 48.2% / 13.09 | 0/7 |
+| **4 系列平均 (32f)** | **0.7196** | **7.5614** | **8.2810** | **0.7040** | **7.4473** | **8.1512** | **−2.17%** | **−1.57%** | — | **32/32 EXACT** |
 
 ### 2. 動的 4D 車載 LiDAR（KITTI `drive_0001` 16f, PCC6 `RG-Flow` + `BlockOT-4D`）
 
@@ -97,7 +111,7 @@
 | **Tier 2** | 物理因果 DAG 予測＋**128-Lane 11-bit Warp rANS** | **20.014** *(AHN4 幾何)* | **99.0 M/s** (カーネル) / **54.8 M/s** (E2E) | 49.29M AHN4 全17列 `2.69 s` (`−20.2%` vs LAZ)・KITTI `97 Hz` |
 | **Tier 3** | **GPU 並列 Order-Free 八分木** (`MW-PNC` + `GPU-IDCM`) | 26.201 *(autzen: **20.564**)* | **214.3 M/s** (カーネル) / **158.8 M/s** (49M) | KITTI `184 Hz` (5.44 ms/f) |
 | **PCC4 Track A (GPU)** | 2-Wave **SensorLattice** 128–512 ストリーム rANS | **7.596–7.998** *(KITTI 幾何)* | **72.8–145.0 Hz** (**17.7 M/s**) | ブラインド順序保存・CPU↔CUDA 完全一致 |
-| **PCC4 Track C (GPU)** | **双方向 GPU Order-Free** (`OctGPU` `24×__dp4a` + `RgbLodGPU`) | **9.008** *(8iVFB計 `−2.02%`)* / **7.905** *(dancer `−5.66%`)* | 符号化 **14.1–21.4×** (`0.95–1.59s`) / 復号 **11.0–12.7 M/s** | 8iVFB `80.5 ms`・dancer `203.7 ms`・G-PCC 6/7 勝利・7/7 CPU≡GPU |
+| **PCC7 Track C (GPU)** | **GPU Order-Free 刷新** (`OctGPU` + `RgbLodGpuPcc7`: GPU 3D-LZ + ARMA + 純整数 Ridge) | **8.722** *(8iVFB計 `−5.13%`)* / **10.250** *(ScanNet `−27.41%`)* | RGB 復号 **10.0–14.9 M/s** (T4 カーネル) | **7/7 G-PCC 制覇**・7/7 6-way SHA-256 完全一致 |
 
 ```bash
 # CUDA ビルド（CUDA Toolkit 11.5+ / CUB 同梱環境: pcc3 CLI と pcc3_bench_gpu を同時ビルド）
@@ -198,16 +212,18 @@ python3 python/verify_pcc3_suite.py
 
 ```
 cpp/
-  include/pcc3/  PCC3–PCC6 本体（geom_octree_pcc4.hpp [OctRG/BlockFlow4D]・attr_lod_pcc4.hpp [LoD-V4/V5]・
+  include/pcc3/  PCC3–PCC7 本体（geom_octree_pcc4.hpp [OctRG/BlockFlow4D]・attr_lod_pcc4.hpp [LoD-V5 ARMA]・
+                 gpu_attr_lod_pcc7.hpp [RgbLodGpuPcc7]・dyn_color_4d.hpp [4D Dynamic Color]・
                  geom_sensor_lattice.hpp・pcc4_ego_motion.hpp・geom_rccd.hpp・mixer_coder.hpp・CUDA GPU 実装）
   include/pcc/   共通 I/O・ストリーミング LAS/LAZ・PLY 書出・Frame・旧 PCC2 対照実装
-  src/           CLI (`pcc3`, 対照用 `pccnorm`)・ベンチマーク実装
+  src/           CLI (`pcc3`, 対照用 `pccnorm`)・ベンチマーク実装 (`pcc7_bench_dyn4d` 等)
   wasm/          WebAssembly ビルド（pcc4_wasm.cpp・las_wasm.cpp・build_wasm.sh・deploy_gh_pages.sh）
   tests/fixtures/  回帰試験用データ
 web/             GitHub Pages ブラウザ版 圧縮・復元＆再現性検証ラボ（index.html・app.js・worker.js・viewer3d.js）
-paper/           論文 8 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf・pcc3_gpu.pdf・pcc4.pdf・pcc5.pdf・pcc6.pdf）
-docs/            詳細検証記録 7 本（pcc3_theory_and_results.md・pcc3_gpu_acceleration.md・pcc4_sensor_lattice.md・
-                 pcc4_orderfree_lod.md・pcc4_gpu_orderfree.md・pcc4_4d_dynamic.md・pcc5_nonhuman_paradigms.md）
+paper/           論文 9 本（coding.pdf・pcc.pdf・order.pdf・pcc3.pdf・pcc3_gpu.pdf・pcc4.pdf・pcc5.pdf・pcc6.pdf・pcc7.pdf）
+docs/            詳細検証記録 9 本（pcc3_theory_and_results.md・pcc3_gpu_acceleration.md・pcc4_sensor_lattice.md・
+                 pcc4_orderfree_lod.md・pcc4_gpu_orderfree.md・pcc4_4d_dynamic.md・pcc5_nonhuman_paradigms.md・
+                 pcc6_non_point_set.md・pcc7_arma_4d_gpu.md）
 python/          自動検証スイート（verify_pcc3_suite.py）およびベンチマークスクリプト
 scripts/         環境構築（setup.sh）
 data/            サンプルデータ（git 管理外）

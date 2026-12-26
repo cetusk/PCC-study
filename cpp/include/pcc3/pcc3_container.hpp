@@ -31,6 +31,7 @@
 #include "pcc3/attr_lod_pcc4.hpp"
 #include "pcc3/gpu_octree_pcc4.hpp"
 #include "pcc3/gpu_attr_lod_pcc4.hpp"
+#include "pcc3/gpu_attr_lod_pcc7.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -209,10 +210,12 @@ enum ColMode : uint8_t {
     CM_RGB_LOD_P4 = 8,
     CM_RGB_LOD_P5 = 9,
     CM_RGB_LOD_P6 = 10,
+    CM_RGB_LOD_P7 = 11,
     CM_GPU_COL   = 21,
     CM_GPU_BYTE8 = 22,
     CM_GPU_RGB     = 23,
     CM_GPU_RGB_LOD = 24,
+    CM_GPU_RGB_LOD_P7 = 25,
 };
 
 inline void write_t2_encoded(ByteWriter& bw, const pcc3_gpu::T2Encoded& enc) {
@@ -2148,15 +2151,12 @@ private:
                     pcc4_gpu::RgbLodGpuPcc4::is_u8_rgb(vR.data(), vG.data(), vB.data(), n) &&
                     pcc4_gpu::RgbLodGpuPcc4::fits_u21(X_ptr, Y_ptr, Z_ptr, n)) {
                     std::vector<int64_t> chY;
-#ifdef PCC3_USE_CUDA
-                    auto rblob = pcc3_gpu::cuda_rgb_lod_gpu_encode(
-                        X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), chY, n);
-#else
-                    auto rblob = pcc4_gpu::RgbLodGpuPcc4::encode(
-                        X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), chY, n);
-#endif
+                    int cp_probe = pcc4::LodCheckerboardRgbV4::probe_copy_mode(
+                        X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), n);
+                    auto rblob = pcc4_gpu::RgbLodGpuPcc7::encode(
+                        X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), chY, n, cp_probe);
                     body.str("RGB");
-                    body.u8(CM_GPU_RGB_LOD);
+                    body.u8(CM_GPU_RGB_LOD_P7);
                     body.bytes(rblob);
                     col_data["__luma_Y__"] = std::move(chY);
                     decoded_cont.push_back({"__luma_Y__", col_data["__luma_Y__"].data()});
@@ -2166,7 +2166,7 @@ private:
                     ++s3_cnt;
                     size_t sz = body.buf.size() - before;
                     out_attr_bytes += sz;
-                    if (breakdown) breakdown->push_back({"RGB(PCC4-LoD-GPU)", sz});
+                    if (breakdown) breakdown->push_back({"RGB(PCC7-LoD-GPU)", sz});
                 } else {
                     std::vector<int64_t> chY(n), chCo(n), chCg(n);
                     for (size_t i = 0; i < n; ++i) {
@@ -2198,22 +2198,15 @@ private:
             bool use_p4_lod = (!FAST && order_free && X_ptr != nullptr && n >= 256 &&
                                pcc4::LodCheckerboardRgbV3::is_u8_rgb(vR.data(), vG.data(), vB.data(), n));
             if (use_p4_lod) {
-                bool use_coons = pcc4::LodCheckerboardRgbV4::is_dense_manifold(X_ptr, Y_ptr, Z_ptr, n);
                 int cp_probe = pcc4::LodCheckerboardRgbV4::probe_copy_mode(
                     X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(), n);
                 bool use_copy = false;
                 std::vector<uint8_t> bs;
                 std::vector<int64_t> dR, dG, dB, chY;
                 auto run_enc = [&](RangeEnc& e, std::vector<int64_t>& y_out, bool cp) {
-                    if (use_coons) {
-                        pcc4::LodCheckerboardRgbV4::process<RangeEnc, true, true>(
-                            e, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
-                            dR, dG, dB, y_out, n, cp);
-                    } else {
-                        pcc4::LodCheckerboardRgbV4::process<RangeEnc, true, false>(
-                            e, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
-                            dR, dG, dB, y_out, n, cp);
-                    }
+                    pcc4::LodCheckerboardRgbV5::process<RangeEnc, true>(
+                        e, X_ptr, Y_ptr, Z_ptr, vR.data(), vG.data(), vB.data(),
+                        dR, dG, dB, y_out, n, cp);
                 };
                 if (cp_probe >= 0) {
                     use_copy = (cp_probe == 1);
@@ -2234,7 +2227,7 @@ private:
                     }
                 }
                 body.str("RGB");
-                body.u8(use_coons ? CM_RGB_LOD_P6 : CM_RGB_LOD_P5);
+                body.u8(CM_RGB_LOD_P7);
                 body.u8(use_copy ? 1u : 0u);
                 body.bytes(bs);
                 col_data["__luma_Y__"] = std::move(chY);
@@ -2246,9 +2239,7 @@ private:
                 size_t sz = body.buf.size() - before;
                 out_attr_bytes += sz;
                 if (breakdown) {
-                    const char* lbl = use_coons
-                        ? (use_copy ? "RGB(PCC6-Coons+3DLZ)" : "RGB(PCC6-Coons)")
-                        : (use_copy ? "RGB(PCC5-Biharm+3DLZ)" : "RGB(PCC5-Biharm)");
+                    const char* lbl = use_copy ? "RGB(PCC7-ARMA+3DLZ)" : "RGB(PCC7-ARMA)";
                     breakdown->push_back({lbl, sz});
                 }
             } else {
@@ -2504,6 +2495,24 @@ private:
                 decoded_cont.push_back({"blue", col_vecs["blue"].data()});
                 return true;
             }
+            if (mode == CM_RGB_LOD_P7) {
+                uint8_t p7_flags = rd.u8();
+                auto bs = rd.bytes();
+                if (!rd.ok || X_ptr == nullptr) return false;
+                RangeDec dec(bs.data(), bs.size());
+                std::vector<int64_t> vR, vG, vB;
+                pcc4::LodCheckerboardRgbV5::process<RangeDec, false>(
+                    dec, X_ptr, Y_ptr, Z_ptr, nullptr, nullptr, nullptr,
+                    vR, vG, vB, luma_y_keep, n, (p7_flags & 1u) != 0);
+                decoded_cont.push_back({"__luma_Y__", luma_y_keep.data()});
+                col_vecs["red"] = std::move(vR);
+                col_vecs["green"] = std::move(vG);
+                col_vecs["blue"] = std::move(vB);
+                decoded_cont.push_back({"red", col_vecs["red"].data()});
+                decoded_cont.push_back({"green", col_vecs["green"].data()});
+                decoded_cont.push_back({"blue", col_vecs["blue"].data()});
+                return true;
+            }
             if (mode == CM_RGB_GRP) {
                 uint8_t rgb_sp = rd.u8();
                 auto bs = rd.bytes();
@@ -2575,6 +2584,27 @@ private:
                     bs.data(), bs.size(), X_ptr, Y_ptr, Z_ptr, n, vR, vG, vB, luma_y_keep);
 #else
                 bool ok_rgb = pcc4_gpu::RgbLodGpuPcc4::decode_cpu(
+                    bs.data(), bs.size(), X_ptr, Y_ptr, Z_ptr, n, vR, vG, vB, luma_y_keep);
+#endif
+                if (!ok_rgb) return false;
+                decoded_cont.push_back({"__luma_Y__", luma_y_keep.data()});
+                col_vecs["red"] = std::move(vR);
+                col_vecs["green"] = std::move(vG);
+                col_vecs["blue"] = std::move(vB);
+                decoded_cont.push_back({"red", col_vecs["red"].data()});
+                decoded_cont.push_back({"green", col_vecs["green"].data()});
+                decoded_cont.push_back({"blue", col_vecs["blue"].data()});
+                return true;
+            }
+            if (mode == CM_GPU_RGB_LOD_P7) {
+                auto bs = rd.bytes();
+                if (!rd.ok || X_ptr == nullptr) return false;
+                std::vector<int64_t> vR, vG, vB;
+#ifdef PCC3_USE_CUDA
+                bool ok_rgb = pcc3_gpu::cuda_rgb_lod_p7_gpu_decode(
+                    bs.data(), bs.size(), X_ptr, Y_ptr, Z_ptr, n, vR, vG, vB, luma_y_keep);
+#else
+                bool ok_rgb = pcc4_gpu::RgbLodGpuPcc7::decode_cpu(
                     bs.data(), bs.size(), X_ptr, Y_ptr, Z_ptr, n, vR, vG, vB, luma_y_keep);
 #endif
                 if (!ok_rgb) return false;
