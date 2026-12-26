@@ -66,6 +66,9 @@ target_link_libraries(pcc3_bench_scale pcc_core)
 add_executable(pcc3_bench_full src/pcc3_bench_full.cpp)
 target_link_libraries(pcc3_bench_full pcc_core)
 
+add_executable(pcc7_bench_dyn4d src/pcc7_bench_dyn4d.cpp)
+target_link_libraries(pcc7_bench_dyn4d pcc_core)
+
 # --- Optional GPU Acceleration (CUDA Tier 1 / Tier 2 / Tier 3) ---
 option(ENABLE_CUDA "Build CUDA GPU acceleration benchmark (Tier 1-3)" OFF)
 if(ENABLE_CUDA)
