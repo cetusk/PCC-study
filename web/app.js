@@ -3,7 +3,12 @@ import { PointCloudViewer } from './viewer3d.js';
 const $ = (id) => document.getElementById(id);
 
 const viewer = new PointCloudViewer($('gl-canvas'));
-const worker = new Worker('./worker.js');
+const worker = new Worker('./worker.js?v=pcc7fix1');
+worker.onerror = (err) => {
+  state.busy = false;
+  setStatus(`Worker 読み込みエラー: ${err.message || 'script error'}`, 'err');
+  updateButtons();
+};
 
 const state = {
   wasmReady: false,

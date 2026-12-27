@@ -1,12 +1,13 @@
 // PCC4 WebAssembly Worker (runs off main thread; zero COOP/COEP headers required)
-importScripts('./wasm/pcc4_wasm.js');
+const WASM_VER = 'pcc7fix1';
+importScripts(`./wasm/pcc4_wasm.js?v=${WASM_VER}`);
 
 let wasmReady = null;
 
 function getWasm() {
   if (!wasmReady) {
     wasmReady = createPcc4Wasm({
-      locateFile: (path) => './wasm/' + path,
+      locateFile: (path) => `./wasm/${path}?v=${WASM_VER}`,
     });
   }
   return wasmReady;
