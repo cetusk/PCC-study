@@ -1,19 +1,23 @@
-# PCC-study — 3D/4D 点群の完全可逆・決定論的圧縮の研究と実装（PCC3–PCC7）
+# BitPCC (`PCC-study`) — 3D/4D 点群の完全可逆・純整数決定論的圧縮
 
 実運用データ（航空 LiDAR・車載回転 LiDAR・地上型 TLS・RGB/法線スタジオ点群・動的 4D LiDAR／動的 4D カラー点群）を対象に、
-「どこにビットが使われているか」を実測し、外部学習重みゼロ・復号時 `libm` ゼロ・クロス ISA／CPU↔CUDA↔WASM32 で SHA-256 完全一致する完全可逆・決定論的点群符号器（**`pcc3` 容器＋PCC3–PCC7 エンジン群**）と、
-研究成果をまとめた **論文 9 本** を置いている。
+外部学習重みゼロ・復号時 `libm` ゼロ・**6-Way SHA-256 ビット完全一致（GCC/Clang `x86-64`/`native` ≡ CUDA ≡ WASM32）** を保証する統一完全可逆点群コーデック **`BitPCC`**（コンテナ形式 `.pcc3`）と、再現検証コード・論文群を置いている。
 
 指標の順は、可逆を前提に **サイズ → 速度 → メモリ**。
 
-> **ブラウザ版 圧縮・復元＆再現性検証ラボ（GitHub Pages / WebAssembly）**: [https://cetusk.github.io/PCC-study/](https://cetusk.github.io/PCC-study/) — 実際の C++17 `PCC3–PCC7` コーデックを WebAssembly にコンパイルし、`.ply` / KITTI `.bin` / 非圧縮 `.las` / `.pcc3` のローカル圧縮・復元・3D プレビュー・SHA-256 ビット完全一致照合（WASM32 == x86-64 == CUDA）をブラウザ内で完結して検証できます。
+> **ブラウザ版 圧縮・復元＆再現性検証ラボ（GitHub Pages / WebAssembly）**: [https://cetusk.github.io/PCC-study/](https://cetusk.github.io/PCC-study/) — 実際の C++17 **`BitPCC`** コーデックを WebAssembly にコンパイルし、`.ply` / KITTI `.bin` / 非圧縮 `.las` / `.pcc3` のローカル圧縮・復元・3D プレビュー・SHA-256 ビット完全一致照合（WASM32 == x86-64 == CUDA）をブラウザ内で完結して検証できます。
+>
+> **ゼロ依存スタンドアロン再現検証（[REPRODUCE.md](REPRODUCE.md)）**: `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DPCC_STANDALONE=ON && cmake --build cpp/build -j && python3 scripts/verify_repro.py`
 
 ---
 
-## 論文（時系列順・全 9 本）
+## 論文（単独フルペーパー ＋ 研究経緯アーカイブ）
 
-| 時期 | 論文 | 内容 |
+最新手法 **`BitPCC`** と最新ベンチマーク結果のみを途中試行錯誤なしで簡潔に凝縮した **単独フルペーパー（`bitpcc_full_paper.pdf`, 6 頁, CI `0 Overfull / 0 Warning` 監査済）** を最上段に置いています。
+
+| 編 / 時期 | 論文 | 内容 |
 |---|---|---|
+| **Full Paper (推薦)** | [**BitPCC: Zero-Weight, Pure-Integer Deterministic 3D/4D Point Cloud Compression on CPU, CUDA, and WebAssembly**](paper/bitpcc_full_paper.pdf) ([TeX](paper/bitpcc_full_paper.tex)) | **最新手法と最新実測結果のみの簡潔な単独フルペーパー（全 6 頁・途中経緯なし）**: `OctRG`（実空間くりこみ群 `RG-Flow`, 8iVFB 幾何 `0.6272 bpp` で CVPR'25 ニューラル `RENO` 突破）・`Lod-ARMA`（3-Ring 因果 3D 空間 ARMA＋DEC Coons＋24-knight 重調和＋`CfL-3D`＋`3D-LZ`, 7 点群平均 `−18.58%` vs G-PCC `v23`）・`BlockOT-4D`＋`Temporal-Coons`（4D KITTI 4/4 全勝・4D カラー最大 `−6.56%` 回帰ゼロ）・`SensorLattice`（ブラインド順序保存 KITTI `11.279 bpp` / `−26.44%`・T4 `145 Hz`）・`RCCD-MoE`（4,929 万点 AHN4 `−34.90%` / 478 MB RSS・T4 `2.69 s`）・純整数 CUDA rANS（7/7 GPU G-PCC 制覇・10.0–14.9 M/s）＆ **6-Way SHA-256 ビット完全一致** を 6 頁に凝縮 |
 | 2026-09 | [Lossless Coding of Airborne LiDAR Attributes in a Geometry-Derived Order](paper/coding.pdf) | 容器が幾何を先に復号する性質を使い、座標だけで決まる順序と予測子を副情報なしで使う |
 | 2026-09 | [A Representation Normalization Layer for Point Cloud Compression](paper/pcc.pdf) | 符号化の前段に置く可逆写像の族と、恒等写像を含む実測選択による非劣化保証（自前容器 PCC2 を含む） |
 | 2026-09 | [Input Order Is an Uncontrolled Variable in Lossless Point Cloud Compression Benchmarks](paper/order.pdf) | 点の並びが可逆符号器の比較を左右することを、8 通りの順序・4 符号器・17 ファイルの 41 ブロック（計 324 行）で示す |
