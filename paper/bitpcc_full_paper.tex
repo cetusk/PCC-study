@@ -456,6 +456,44 @@ headers, footers, metadata, and VLR/EVLR/ExtraBytes) compiled with
 \texttt{tmc13 v23.0-rc2} CTC Lossless~\cite{gpcc} and \texttt{LASzip}~\cite{laszip}.
 GPU benchmarks run on a single NVIDIA Tesla~T4 (\texttt{sm\_75}, CUDA~13.0).
 
+\begin{table*}[t]
+\centering
+\caption{Dynamic 4D lossless benchmarks: (a)~8iVFB~v2 dynamic color ($4$ sequences $\times 8$ frames = $32$ frames, 1I+7P, $32/32$ exact, cross-ISA hash \texttt{353b89b27eec7f90}); (b)~KITTI \texttt{drive\_0001} dynamic LiDAR ($16$ frames across $4$ resolutions, $64/64$ exact, \textbf{4/4 wins} vs.\ G-PCC \texttt{v23}).}
+\label{tab:4d}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{0.488\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\multicolumn{7}{c}{\textbf{(a) 4D Dynamic Color (8iVFB~v2, 32 Frames)}} \\
+\midrule
+Seq.\ (1I+7P) & Intra Tot & 4D Geom & 4D RGB & \textbf{4D Tot} & Saving & Gate \\
+\midrule
+\texttt{soldier}     &  6.9993 & 0.5932 & 5.9468 &  \textbf{6.5399} & \textbf{$-$6.56\%} & 7/7 \\
+\texttt{loot}        &  6.1902 & 0.6494 & 5.5008 &  \textbf{6.1502} & $-$0.65\% & 7/7 \\
+\texttt{redandblack} &  9.1119 & 0.8865 & 8.2053 &  \textbf{9.0918} & $-$0.22\% & 7/7 \\
+\texttt{longdress}   & 10.8228 & 0.6869 & 10.1361 & \textbf{10.8230} & $+$0.00\% & 0/7 \\
+\textbf{4-Seq Avg}   &  8.2810 & 0.7040 & 7.4473 &  \textbf{8.1512} & \textbf{$-$1.57\%} & 32/32 \\
+\bottomrule
+\end{tabular}%
+}\hfill%
+\resizebox{0.488\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\multicolumn{6}{c}{\textbf{(b) 4D Dynamic LiDAR (KITTI \texttt{drive\_0001}, 16 Frames)}} \\
+\midrule
+Res. & Unique Pts & G-PCC \texttt{v23} & \textbf{\texttt{BitPCC-4D}} & vs.\ G-PCC & 1f OT/Enc/Dec \\
+\midrule
+10\,cm & 1,028,050 & 3.8907 & \textbf{3.5553} & \textbf{$-$8.62\%} & 0.13/0.39/0.38\,s \\
+ 5\,cm & 1,500,989 & 5.1304 & \textbf{4.6877} & \textbf{$-$8.63\%} & 0.20/0.76/0.75\,s \\
+ 2\,cm & 1,889,403 & 7.3938 & \textbf{7.1095} & \textbf{$-$3.84\%} & 0.38/1.32/1.29\,s \\
+ 1\,cm & 1,949,137 & 9.8776 & \textbf{9.7985} & \textbf{$-$0.80\%} & 0.39/1.73/1.73\,s \\
+\multicolumn{6}{r}{\emph{All 64/64 frames bit-exact; \texttt{x86-64} $\equiv$ \texttt{native} FNV-1a match.}} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
 \subsection{Static 3D Color Point Clouds (CPU and GPU)}\label{sec:eval_static}
 
 Table~\ref{tab:static} summarizes the $7$-cloud benchmark spanning dense
@@ -499,44 +537,6 @@ MPEG G-PCC~\texttt{v23} across \textbf{all 4/4 resolutions} ($10$\,cm:
 $1$\,cm: \textbf{$-$0.80\%}) with $64/64$ exact frames and cross-ISA hash
 identity.
 \end{itemize}
-
-\begin{table*}[t]
-\centering
-\caption{Dynamic 4D lossless benchmarks: (a)~8iVFB~v2 dynamic color ($4$ sequences $\times 8$ frames = $32$ frames, 1I+7P, $32/32$ exact, cross-ISA hash \texttt{353b89b27eec7f90}); (b)~KITTI \texttt{drive\_0001} dynamic LiDAR ($16$ frames across $4$ resolutions, $64/64$ exact, \textbf{4/4 wins} vs.\ G-PCC \texttt{v23}).}
-\label{tab:4d}
-\scriptsize
-\setlength{\tabcolsep}{3.5pt}
-\resizebox{0.488\textwidth}{!}{%
-\begin{tabular}{@{}lrrrrrr@{}}
-\toprule
-\multicolumn{7}{c}{\textbf{(a) 4D Dynamic Color (8iVFB~v2, 32 Frames)}} \\
-\midrule
-Seq.\ (1I+7P) & Intra Tot & 4D Geom & 4D RGB & \textbf{4D Tot} & Saving & Gate \\
-\midrule
-\texttt{soldier}     &  6.9993 & 0.5932 & 5.9468 &  \textbf{6.5399} & \textbf{$-$6.56\%} & 7/7 \\
-\texttt{loot}        &  6.1902 & 0.6494 & 5.5008 &  \textbf{6.1502} & $-$0.65\% & 7/7 \\
-\texttt{redandblack} &  9.1119 & 0.8865 & 8.2053 &  \textbf{9.0918} & $-$0.22\% & 7/7 \\
-\texttt{longdress}   & 10.8228 & 0.6869 & 10.1361 & \textbf{10.8230} & $+$0.00\% & 0/7 \\
-\textbf{4-Seq Avg}   &  8.2810 & 0.7040 & 7.4473 &  \textbf{8.1512} & \textbf{$-$1.57\%} & 32/32 \\
-\bottomrule
-\end{tabular}%
-}\hfill%
-\resizebox{0.488\textwidth}{!}{%
-\begin{tabular}{@{}lrrrrr@{}}
-\toprule
-\multicolumn{6}{c}{\textbf{(b) 4D Dynamic LiDAR (KITTI \texttt{drive\_0001}, 16 Frames)}} \\
-\midrule
-Res. & Unique Pts & G-PCC \texttt{v23} & \textbf{\texttt{BitPCC-4D}} & vs.\ G-PCC & 1f OT/Enc/Dec \\
-\midrule
-10\,cm & 1,028,050 & 3.8907 & \textbf{3.5553} & \textbf{$-$8.62\%} & 0.13/0.39/0.38\,s \\
- 5\,cm & 1,500,989 & 5.1304 & \textbf{4.6877} & \textbf{$-$8.63\%} & 0.20/0.76/0.75\,s \\
- 2\,cm & 1,889,403 & 7.3938 & \textbf{7.1095} & \textbf{$-$3.84\%} & 0.38/1.32/1.29\,s \\
- 1\,cm & 1,949,137 & 9.8776 & \textbf{9.7985} & \textbf{$-$0.80\%} & 0.39/1.73/1.73\,s \\
-\multicolumn{6}{r}{\emph{All 64/64 frames bit-exact; \texttt{x86-64} $\equiv$ \texttt{native} FNV-1a match.}} \\
-\bottomrule
-\end{tabular}%
-}
-\end{table*}
 
 \subsection{Order-Preserving Rotating LiDAR and TLS}\label{sec:eval_kitti}
 
