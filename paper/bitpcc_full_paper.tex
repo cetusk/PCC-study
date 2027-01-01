@@ -30,8 +30,10 @@
 
 \newtheorem{proposition}{Proposition}
 
-\title{\bfseries BitPCC: Zero-Weight, Pure-Integer Deterministic 3D/4D\\
-Point Cloud Compression across CPU, CUDA, and WebAssembly}
+\setcounter{dbltopnumber}{2}
+\renewcommand{\dbltopfraction}{0.85}
+\title{\bfseries BitPCC: Zero-Weight, Pure-Integer Deterministic\\
+3D/4D Point Cloud Compression on CPU, CUDA, and WebAssembly}
 \author{cetusk \\ \small Independent Research --- \texttt{github.com/cetusk/PCC-study}}
 \date{January 2027}
 
@@ -357,6 +359,38 @@ voxel overlap $\ge 20\%$ and temporal luma MAD $\le 9$, cleanly falling back to
 intra \texttt{BitPCC} whenever independent per-frame re-voxelization induces
 sub-voxel phase aliasing.
 
+\begin{table*}[t]
+\centering
+\caption{End-to-end static 3D color compression (\texttt{-{}-order-free}, bpp including full container headers) against official MPEG G-PCC \texttt{tmc13 v23.0-rc2} CTC across 7 real datasets. Both \texttt{BitPCC} (CPU) and \texttt{BitPCC-GPU} (Tesla~T4) beat G-PCC on \textbf{7/7 datasets} with $7/7$ multiset-exact verification and 6-way SHA-256 identity.}
+\label{tab:static}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Dataset & G-PCC \texttt{v23} & \multicolumn{3}{c}{\textbf{\texttt{BitPCC} (CPU \texttt{max})}} & vs.\ G-PCC & \multicolumn{3}{c}{\textbf{\texttt{BitPCC-GPU} (Tesla~T4)}} & GPU vs.\ G-PCC \\
+\cmidrule(lr){3-5}\cmidrule(lr){7-9}
+ & Total & Geom (\texttt{OctRG}) & RGB (\texttt{ARMA}) & \textbf{Total} & $\Delta$ (\%) & GPU RGB & \textbf{GPU Total} & T4 RGB Speed & $\Delta$ (\%) \\
+\midrule
+\texttt{longdress\_10}   & 12.299 & 0.6201 & 10.1350 & \textbf{10.7582} & \textbf{$-$12.53\%} & 10.6547 & \textbf{11.4328} & 14.3\,M/s & $-$7.04\% \\
+\texttt{loot\_10}        &  6.769 & 0.5810 &  5.4076 &  \textbf{5.9919} & \textbf{$-$11.48\%} &  5.8880 &  \textbf{6.6305} & 14.8\,M/s & $-$2.05\% \\
+\texttt{redandblack\_10} & 10.032 & 0.6964 &  8.1663 &  \textbf{8.8663} & \textbf{$-$11.62\%} &  8.6691 &  \textbf{9.5302} & 12.0\,M/s & $-$5.00\% \\
+\texttt{soldier\_10}     &  7.673 & 0.6121 &  6.0387 &  \textbf{6.6533} & \textbf{$-$13.29\%} &  6.5368 &  \textbf{7.2932} & 13.6\,M/s & $-$4.95\% \\
+\textbf{8iVFB~v2 Avg}    & \textbf{9.193} & \textbf{0.6274}$^\dagger$ & \textbf{7.4369} & \textbf{8.0674} & \textbf{$-$12.25\%} & \textbf{7.9372} & \textbf{8.7217} & 12.0--14.8\,M/s & \textbf{$-$5.13\%} \\
+\midrule
+\texttt{dancer\_11} (2.59M) &  8.379 & 0.4859 &  6.0704 &  \textbf{6.5574} & \textbf{$-$21.74\%} &  6.6210 &  \textbf{7.2050} & 14.9\,M/s & $-$14.00\% \\
+\texttt{scannet\_033}    & 14.120 & 3.3105 &  4.7056 &  \textbf{8.0207} & \textbf{$-$43.20\%} &  6.0415 & \textbf{10.2501} & 14.1\,M/s & $-$27.41\% \\
+\texttt{sensat\_040}     & 15.430 & 3.4787 & 10.4948 & \textbf{13.9775} &  \textbf{$-$9.41\%} & 11.2218 & \textbf{15.1966} & 10.0\,M/s &  $-$1.51\% \\
+\midrule
+\textbf{7-Cloud Mean}    & \textbf{10.672} & \textbf{1.3978} & \textbf{7.2883} & \textbf{8.6893} & \textbf{$-$18.58\%} & \textbf{7.9476}$^\ddagger$ & \textbf{9.6483} & \textbf{10.0--14.9\,M/s} & \textbf{$-$9.59\%} \\
+\bottomrule
+\end{tabular}%
+}
+\\[2pt]
+{\scriptsize $^\dagger$Standalone \texttt{OctRG} 8iVFB geometry is \textbf{0.6272\,bpp}, outperforming CVPR'25 neural \texttt{RENO} (0.630\,bpp~\cite{reno}) with zero external learned weights.\\
+$^\ddagger$GPU RGB mean \textbf{7.9476\,bpp} beats G-PCC PredT RGB mean (9.0844\,bpp) by \textbf{$-$12.52\%} with 7/7 wins and CPU$\equiv$CUDA SHA-256 bit identity.}
+\end{table*}
+
 \subsection{Order-Preserving Rotating and Airborne LiDAR}\label{sec:lidar}
 
 \paragraph{Blind rotating LiDAR (\texttt{SensorLattice}).}
@@ -421,38 +455,6 @@ headers, footers, metadata, and VLR/EVLR/ExtraBytes) compiled with
 \texttt{-O3 -fwrapv -ffp-contract=off}. Baselines are official MPEG G-PCC
 \texttt{tmc13 v23.0-rc2} CTC Lossless~\cite{gpcc} and \texttt{LASzip}~\cite{laszip}.
 GPU benchmarks run on a single NVIDIA Tesla~T4 (\texttt{sm\_75}, CUDA~13.0).
-
-\begin{table*}[t]
-\centering
-\caption{End-to-end static 3D color compression (\texttt{-{}-order-free}, bpp including full container headers) against official MPEG G-PCC \texttt{tmc13 v23.0-rc2} CTC across 7 real datasets. Both \texttt{BitPCC} (CPU) and \texttt{BitPCC-GPU} (Tesla~T4) beat G-PCC on \textbf{7/7 datasets} with $7/7$ multiset-exact verification and 6-way SHA-256 identity.}
-\label{tab:static}
-\scriptsize
-\setlength{\tabcolsep}{3.5pt}
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lrrrrrrrrr@{}}
-\toprule
-Dataset & G-PCC \texttt{v23} & \multicolumn{3}{c}{\textbf{\texttt{BitPCC} (CPU \texttt{max})}} & vs.\ G-PCC & \multicolumn{3}{c}{\textbf{\texttt{BitPCC-GPU} (Tesla~T4)}} & GPU vs.\ G-PCC \\
-\cmidrule(lr){3-5}\cmidrule(lr){7-9}
- & Total & Geom (\texttt{OctRG}) & RGB (\texttt{ARMA}) & \textbf{Total} & $\Delta$ (\%) & GPU RGB & \textbf{GPU Total} & T4 RGB Speed & $\Delta$ (\%) \\
-\midrule
-\texttt{longdress\_10}   & 12.299 & 0.6201 & 10.1350 & \textbf{10.7582} & \textbf{$-$12.53\%} & 10.6547 & \textbf{11.4328} & 14.3\,M/s & $-$7.04\% \\
-\texttt{loot\_10}        &  6.769 & 0.5810 &  5.4076 &  \textbf{5.9919} & \textbf{$-$11.48\%} &  5.8880 &  \textbf{6.6305} & 14.8\,M/s & $-$2.05\% \\
-\texttt{redandblack\_10} & 10.032 & 0.6964 &  8.1663 &  \textbf{8.8663} & \textbf{$-$11.62\%} &  8.6691 &  \textbf{9.5302} & 12.0\,M/s & $-$5.00\% \\
-\texttt{soldier\_10}     &  7.673 & 0.6121 &  6.0387 &  \textbf{6.6533} & \textbf{$-$13.29\%} &  6.5368 &  \textbf{7.2932} & 13.6\,M/s & $-$4.95\% \\
-\textbf{8iVFB~v2 Avg}    & \textbf{9.193} & \textbf{0.6274}$^\dagger$ & \textbf{7.4369} & \textbf{8.0674} & \textbf{$-$12.25\%} & \textbf{7.9372} & \textbf{8.7217} & 12.0--14.8\,M/s & \textbf{$-$5.13\%} \\
-\midrule
-\texttt{dancer\_11} (2.59M) &  8.379 & 0.4859 &  6.0704 &  \textbf{6.5574} & \textbf{$-$21.74\%} &  6.6210 &  \textbf{7.2050} & 14.9\,M/s & $-$14.00\% \\
-\texttt{scannet\_033}    & 14.120 & 3.3105 &  4.7056 &  \textbf{8.0207} & \textbf{$-$43.20\%} &  6.0415 & \textbf{10.2501} & 14.1\,M/s & $-$27.41\% \\
-\texttt{sensat\_040}     & 15.430 & 3.4787 & 10.4948 & \textbf{13.9775} &  \textbf{$-$9.41\%} & 11.2218 & \textbf{15.1966} & 10.0\,M/s &  $-$1.51\% \\
-\midrule
-\textbf{7-Cloud Mean}    & \textbf{10.672} & \textbf{1.3978} & \textbf{7.2883} & \textbf{8.6893} & \textbf{$-$18.58\%} & \textbf{7.9476}$^\ddagger$ & \textbf{9.6483} & \textbf{10.0--14.9\,M/s} & \textbf{$-$9.59\%} \\
-\bottomrule
-\end{tabular}%
-}
-\\[2pt]
-{\scriptsize $^\dagger$Standalone \texttt{OctRG} 8iVFB geometry is \textbf{0.6272\,bpp}, outperforming CVPR'25 neural \texttt{RENO} (0.630\,bpp~\cite{reno}) with zero external learned weights.\\
-$^\ddagger$GPU RGB mean \textbf{7.9476\,bpp} beats G-PCC PredT RGB mean (9.0844\,bpp) by \textbf{$-$12.52\%} with 7/7 wins and CPU$\equiv$CUDA SHA-256 bit identity.}
-\end{table*}
 
 \subsection{Static 3D Color Point Clouds (CPU and GPU)}\label{sec:eval_static}
 
