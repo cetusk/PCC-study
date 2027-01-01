@@ -590,32 +590,6 @@ G-PCC \texttt{v23} PredG+Ang & No & Yes & 10.600 & 4.733 & 15.333 & 4.1\,Hz \\
 }
 \end{table}
 
-\subsection{Large-Scale Airborne LiDAR and Out-of-Core Streaming}\label{sec:eval_als}
-
-Table~\ref{tab:als} presents full-scale multi-return ALS evaluation across a
-$49.29$M-point AHN4 tile ($17$ columns + ExtraBytes, $439.74$\,MB \texttt{LAZ})
-and six $2$M-point production tiles (\texttt{AHN3/4/5}, \texttt{workshop},
-\texttt{red-rocks}, \texttt{autzen-2023}):
-\begin{itemize}
-\item \textbf{49.29M AHN4 streaming}: \texttt{BitPCC max-8t} compresses
-$439.74$\,MB \texttt{LAZ} down to \textbf{286.28\,MB} (\textbf{46.463\,bpp},
-\textbf{$-$34.90\%} / $-153.5$\,MB) within \textbf{477.9\,MB} peak RSS
-($353.6$\,MB unpack, $21$--$25\times$ less memory than in-memory loading).
-\texttt{fast-8t} decodes all $49.29$M points in \textbf{68.8\,s} ($-31.04\%$
-vs.\ \texttt{LAZ}) at $410.9$\,MB RSS; \texttt{BitPCC-GPU} decodes all $17$
-columns in \textbf{2.69\,s} E2E ($1.22$\,s kernel, $40.3$\,M\,pts/s, $-20.2\%$
-vs.\ \texttt{LAZ}; geometry alone $92.0$\,M\,pts/s, and \texttt{GPU-Oct+IDCM}
-$158.8$\,M\,pts/s). Footer indexing serves \texttt{info} in \textbf{3.9\,ms}
-and $50\times 50$\,m \texttt{-{}-bbox} partial extraction ($107{,}698$ pts,
-$11/99$ chunks) in \textbf{15.37\,s} ($10.5\times$ faster). Bounded-error
-\texttt{-{}-eps} ($4$--$32$\,mm, bit-exact attributes) reaches
-\textbf{41.09--35.57\,bpp} ($-42.4\%$ to $-50.2\%$).
-\item \textbf{Six $2$M ALS tiles}: \texttt{BitPCC} beats \texttt{LASzip} on
-\textbf{6/6 tiles} by \textbf{$-$8.51\%} to \textbf{$-$34.80\%} while
-\texttt{fast-8t} decodes $8.7$--$13.4\times$ faster ($0.47$--$0.94$\,s/tile),
-with $24/24$ full-column + VLR/EVLR verification passes.
-\end{itemize}
-
 \begin{table*}[t]
 \centering
 \caption{Large-scale airborne LiDAR (ALS) lossless benchmarks (all columns + VLR/EVLR/ExtraBytes preserved bit-exactly) against \texttt{LASzip}: (a)~full 49.29M-point AHN4 tile; (b)~six 2M-point tiles (\texttt{max-1t}/\texttt{max-8t}/\texttt{fast-8t}, \textbf{6/6 wins} vs.\ \texttt{LASzip}).}
@@ -655,6 +629,32 @@ Tile (2M) & \texttt{LASzip} & \textbf{\texttt{max-1t}} & \textbf{\texttt{max-8t}
 \end{tabular}%
 }
 \end{table*}
+
+\subsection{Large-Scale Airborne LiDAR and Out-of-Core Streaming}\label{sec:eval_als}
+
+Table~\ref{tab:als} presents full-scale multi-return ALS evaluation across a
+$49.29$M-point AHN4 tile ($17$ columns + ExtraBytes, $439.74$\,MB \texttt{LAZ})
+and six $2$M-point production tiles (\texttt{AHN3/4/5}, \texttt{workshop},
+\texttt{red-rocks}, \texttt{autzen-2023}):
+\begin{itemize}
+\item \textbf{49.29M AHN4 streaming}: \texttt{BitPCC max-8t} compresses
+$439.74$\,MB \texttt{LAZ} down to \textbf{286.28\,MB} (\textbf{46.463\,bpp},
+\textbf{$-$34.90\%} / $-153.5$\,MB) within \textbf{477.9\,MB} peak RSS
+($353.6$\,MB unpack, $21$--$25\times$ less memory than in-memory loading).
+\texttt{fast-8t} decodes all $49.29$M points in \textbf{68.8\,s} ($-31.04\%$
+vs.\ \texttt{LAZ}) at $410.9$\,MB RSS; \texttt{BitPCC-GPU} decodes all $17$
+columns in \textbf{2.69\,s} E2E ($1.22$\,s kernel, $40.3$\,M\,pts/s, $-20.2\%$
+vs.\ \texttt{LAZ}; geometry alone $92.0$\,M\,pts/s, and \texttt{GPU-Oct+IDCM}
+$158.8$\,M\,pts/s). Footer indexing serves \texttt{info} in \textbf{3.9\,ms}
+and $50\times 50$\,m \texttt{-{}-bbox} partial extraction ($107{,}698$ pts,
+$11/99$ chunks) in \textbf{15.37\,s} ($10.5\times$ faster). Bounded-error
+\texttt{-{}-eps} ($4$--$32$\,mm, bit-exact attributes) reaches
+\textbf{41.09--35.57\,bpp} ($-42.4\%$ to $-50.2\%$).
+\item \textbf{Six $2$M ALS tiles}: \texttt{BitPCC} beats \texttt{LASzip} on
+\textbf{6/6 tiles} by \textbf{$-$8.51\%} to \textbf{$-$34.80\%} while
+\texttt{fast-8t} decodes $8.7$--$13.4\times$ faster ($0.47$--$0.94$\,s/tile),
+with $24/24$ full-column + VLR/EVLR verification passes.
+\end{itemize}
 
 \subsection{6-Way Cross-Architecture Bit Determinism}\label{sec:eval_det}
 
