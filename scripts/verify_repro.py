@@ -204,25 +204,37 @@ def main() -> int:
             all_ok = all_ok and det_ok
             print(f"{name:<26} {ms:8.1f} {out1.stat().st_size:8d} {h1[:16]:>16} {tag:>11}  {'PASS' if det_ok else 'FAIL'}")
 
-        # Dynamic 4D Color benchmark verification (4 moving voxelized frames)
+        # Dynamic 4D Color benchmark verification (4 sequences x 2 frames = 8 moving colored frames)
         if dyn4d.exists():
-            fpaths = []
-            for fi in range(4):
-                fp = tdir / f"dyn4d_f{fi}.ply"
-                write_voxel_color_ply(fp, shift_x=fi * 2, shift_y=fi, seed=42)
-                fpaths.append(fp)
+            dyn_root = tdir / "dyn8i"
+            for si, seq in enumerate(["soldier", "loot", "redandblack", "longdress"]):
+                sdir = dyn_root / seq
+                sdir.mkdir(parents=True, exist_ok=True)
+                for fi in range(2):
+                    write_voxel_color_ply(sdir / f"{seq}_{fi:03d}.ply", shift_x=fi * (si % 2 + 1), shift_y=fi, seed=42 + si)
+            base_arg = str(dyn_root) + "/"
             t0 = time.perf_counter()
-            out_a = run_cmd([dyn4d] + fpaths)
+            out_a = run_cmd([dyn4d, base_arg, "2"])
             ms = (time.perf_counter() - t0) * 1000.0
-            out_b = run_cmd([dyn4d] + fpaths)
-            ok4d = ("EXACT" in out_a or "4/4" in out_a) and (out_a == out_b)
-            # Extract hash if printed
+            out_b = run_cmd([dyn4d, base_arg, "2"])
+            ok4d = ("EXACT" in out_a) and (out_a == out_b)
+            tag4d = "2xEXACT"
+            # Cross-compiler 4D check if compare build also contains pcc7_bench_dyn4d
+            if cmp_bin and cmp_bin.exists():
+                cmp_dyn4d = cmp_bin.parent / f"pcc7_bench_dyn4d{exe}"
+                if cmp_dyn4d.exists():
+                    out_c = run_cmd([cmp_dyn4d, base_arg, "2"])
+                    if out_c == out_a:
+                        tag4d = "XISA==EXACT"
+                    else:
+                        ok4d = False
+                        tag4d = "XISA_DIFF"
             h4d = "-"
             for tok in out_a.split():
                 if tok.startswith("hash="):
                     h4d = tok.split("=", 1)[1][:16]
             all_ok = all_ok and ok4d
-            print(f"{'dyn4d_color_4f':<26} {ms:8.1f} {'-':>8} {h4d:>16} {'2xEXACT':>11}  {'PASS' if ok4d else 'FAIL'}")
+            print(f"{'dyn4d_color_4x2f':<26} {ms:8.1f} {'-':>8} {h4d:>16} {tag4d:>11}  {'PASS' if ok4d else 'FAIL'}")
 
     print("-" * 82)
     if not all_ok:

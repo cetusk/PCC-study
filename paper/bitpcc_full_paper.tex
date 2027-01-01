@@ -427,7 +427,8 @@ GPU benchmarks run on a single NVIDIA Tesla~T4 (\texttt{sm\_75}, CUDA~13.0).
 \caption{End-to-end static 3D color compression (\texttt{-{}-order-free}, bpp including full container headers) against official MPEG G-PCC \texttt{tmc13 v23.0-rc2} CTC across 7 real datasets. Both \texttt{BitPCC} (CPU) and \texttt{BitPCC-GPU} (Tesla~T4) beat G-PCC on \textbf{7/7 datasets} with $7/7$ multiset-exact verification and 6-way SHA-256 identity.}
 \label{tab:static}
 \scriptsize
-\setlength{\tabcolsep}{4.3pt}
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrrrrrr@{}}
 \toprule
 Dataset & G-PCC \texttt{v23} & \multicolumn{3}{c}{\textbf{\texttt{BitPCC} (CPU \texttt{max})}} & vs.\ G-PCC & \multicolumn{3}{c}{\textbf{\texttt{BitPCC-GPU} (Tesla~T4)}} & GPU vs.\ G-PCC \\
@@ -446,7 +447,8 @@ Dataset & G-PCC \texttt{v23} & \multicolumn{3}{c}{\textbf{\texttt{BitPCC} (CPU \
 \midrule
 \textbf{7-Cloud Mean}    & \textbf{10.672} & \textbf{1.3978} & \textbf{7.2883} & \textbf{8.6893} & \textbf{$-$18.58\%} & \textbf{7.9476}$^\ddagger$ & \textbf{9.6483} & \textbf{10.0--14.9\,M/s} & \textbf{$-$9.59\%} \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \\[2pt]
 {\scriptsize $^\dagger$Standalone \texttt{OctRG} 8iVFB geometry is \textbf{0.6272\,bpp}, outperforming CVPR'25 neural \texttt{RENO} (0.630\,bpp~\cite{reno}) with zero external learned weights.\\
 $^\ddagger$GPU RGB mean \textbf{7.9476\,bpp} beats G-PCC PredT RGB mean (9.0844\,bpp) by \textbf{$-$12.52\%} with 7/7 wins and CPU$\equiv$CUDA SHA-256 bit identity.}
@@ -565,7 +567,8 @@ RGB), \texttt{BitPCC} reaches $78.78$\,bpp order-preserving ($-6.68\%$ vs.\
 \caption{Rotating LiDAR lossless coding on KITTI \texttt{drive\_0001} (108 frames, 13.18M pts, 1\,mm). \texttt{BitPCC} requires zero calibration and preserves $100\%$ raw \texttt{.bin} point order.}
 \label{tab:kitti}
 \scriptsize
-\setlength{\tabcolsep}{2.8pt}
+\setlength{\tabcolsep}{2.4pt}
+\resizebox{\columnwidth}{!}{%
 \begin{tabular}{@{}lccrrrr@{}}
 \toprule
 Codec / Mode & Order & Calib. & Geom & Int. & Total & Decode \\
@@ -578,7 +581,8 @@ G-PCC \texttt{v23} PredG+Ang & No & Yes & 10.600 & 4.733 & 15.333 & 4.1\,Hz \\
 \textbf{\texttt{BitPCC} \texttt{fast}} & \textbf{Yes} & \textbf{No} & \textbf{6.938} & \textbf{4.380} & \textbf{11.318} & 24.4\,Hz \\
 \textbf{\texttt{BitPCC} \texttt{max}} & \textbf{Yes} & \textbf{No} & \textbf{6.899} & \textbf{4.380} & \textbf{11.279} & 18.0\,Hz \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \subsection{Large-Scale Airborne LiDAR and Out-of-Core Streaming}\label{sec:eval_als}
