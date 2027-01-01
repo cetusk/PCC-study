@@ -632,4 +632,71 @@ bool read_points_any(const std::string& path, std::vector<double>& xyz, size_t& 
     return true;
 }
 
+bool pointclouds_equal(const PointCloud& a, const PointCloud& b, bool counts,
+                       std::string& diff) {
+    char m[256];
+    auto bits_eq = [](double x, double y) { return std::memcmp(&x, &y, sizeof x) == 0; };
+    if (a.n != b.n) { std::snprintf(m, sizeof m, "count %zu != %zu", a.n, b.n); diff = m; return false; }
+    for (int c = 0; c < 3; ++c)
+        if (!bits_eq(a.scale[c], b.scale[c]) || !bits_eq(a.offset[c], b.offset[c]))
+            { diff = "scale / offset"; return false; }
+    const std::vector<int32_t>* ga[3] = {&a.X, &a.Y, &a.Z};
+    const std::vector<int32_t>* gb[3] = {&b.X, &b.Y, &b.Z};
+    for (int c = 0; c < 3; ++c)
+        for (size_t i = 0; i < a.n; ++i)
+            if ((*ga[c])[i] != (*gb[c])[i]) {
+                std::snprintf(m, sizeof m, "%c[%zu] %d != %d", "XYZ"[c], i, (*ga[c])[i], (*gb[c])[i]);
+                diff = m; return false;
+            }
+    if (a.point_format != b.point_format || a.point_record_len != b.point_record_len ||
+        a.version_minor != b.version_minor) { diff = "point format / record len / version"; return false; }
+    if (a.fields.size() != b.fields.size()) { diff = "field count"; return false; }
+    for (const auto& kv : a.fields) {
+        auto it = b.fields.find(kv.first);
+        if (it == b.fields.end()) { diff = "missing field: " + kv.first; return false; }
+        for (size_t i = 0; i < a.n; ++i)
+            if (kv.second.at(i) != it->second.at(i)) {
+                std::snprintf(m, sizeof m, "%s[%zu] %lld != %lld", kv.first.c_str(), i,
+                              (long long)kv.second.at(i), (long long)it->second.at(i));
+                diff = m; return false;
+            }
+    }
+    if (a.extra.size() != b.extra.size()) { diff = "ExtraBytes dim count"; return false; }
+    for (size_t k = 0; k < a.extra.size(); ++k) {
+        const ExtraDim& x = a.extra[k]; const ExtraDim& y = b.extra[k];
+        if (x.name != y.name || x.col != y.col || x.type != y.type || x.nbytes != y.nbytes ||
+            x.raw_dt != y.raw_dt || x.raw_opts != y.raw_opts || x.byte_offset != y.byte_offset ||
+            x.undocumented != y.undocumented || x.description != y.description)
+            { diff = "ExtraBytes dim: " + x.name; return false; }
+    }
+    auto vlr_eq = [](const std::vector<PointCloud::RawVlr>& x,
+                     const std::vector<PointCloud::RawVlr>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t k = 0; k < x.size(); ++k)
+            if (x[k].user_id != y[k].user_id || x[k].record_id != y[k].record_id ||
+                x[k].description != y[k].description || x[k].data != y[k].data) return false;
+        return true;
+    };
+    if (!vlr_eq(a.vlrs, b.vlrs)) { diff = "VLR"; return false; }
+    if (!vlr_eq(a.evlrs, b.evlrs)) { diff = "EVLR"; return false; }
+    if (a.extra_vlr != b.extra_vlr || a.extra_vlr_desc != b.extra_vlr_desc ||
+        a.extra_vlr_pos != b.extra_vlr_pos) { diff = "ExtraBytes VLR"; return false; }
+    if (a.file_source_id != b.file_source_id || a.global_encoding != b.global_encoding ||
+        a.creation_day != b.creation_day || a.creation_year != b.creation_year ||
+        a.system_identifier != b.system_identifier ||
+        a.generating_software != b.generating_software) { diff = "header fields"; return false; }
+    if (a.user_in_header != b.user_in_header || a.user_after_header != b.user_after_header)
+        { diff = "user data"; return false; }
+    if (std::memcmp(a.hdr_guid, b.hdr_guid, 16) != 0) { diff = "GUID"; return false; }
+    if (counts) {
+        for (int k = 0; k < 6; ++k)
+            if (!bits_eq(a.hdr_minmax[k], b.hdr_minmax[k])) { diff = "header minmax"; return false; }
+        if (a.hdr_legacy_n != b.hdr_legacy_n || a.hdr_ext_n != b.hdr_ext_n ||
+            std::memcmp(a.hdr_by_ret, b.hdr_by_ret, sizeof a.hdr_by_ret) != 0 ||
+            std::memcmp(a.hdr_ext_by_ret, b.hdr_ext_by_ret, sizeof a.hdr_ext_by_ret) != 0)
+            { diff = "header point counts"; return false; }
+    }
+    return true;
+}
+
 } // namespace pcc

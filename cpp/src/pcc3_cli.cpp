@@ -250,6 +250,7 @@ int main(int argc, char** argv) {
         std::string in_path = argv[2], out_path = argv[3];
         if (!parse_opts(argc, argv, 4, cf)) return 1;
 
+#ifndef PCC3_NO_LAS_STREAM
         const bool is_las = ends_with_ci(in_path, ".las") || ends_with_ci(in_path, ".laz");
         bool use_stream = false;
         if (is_las && !cf.no_stream) {
@@ -295,6 +296,7 @@ int main(int argc, char** argv) {
                         cf.do_verify ? " [verified OK]" : "");
             return 0;
         }
+#endif
 
         pcc::Frame fr;
         if (!pcc::load_frame(in_path, fr, err, cf.max_pts)) {
@@ -350,6 +352,7 @@ int main(int argc, char** argv) {
         std::string in_path = argv[2], out_path = argv[3];
         if (!parse_opts(argc, argv, 4, cf)) return 1;
 
+#ifndef PCC3_NO_LAS_STREAM
         pcc3::ArchiveIndex idx;
         bool is_v4 = pcc3::Pcc3Container::read_index_file(in_path, idx, err);
         const bool out_las = ends_with_ci(out_path, ".las") || ends_with_ci(out_path, ".laz");
@@ -375,6 +378,9 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+#else
+        const bool out_ply = ends_with_ci(out_path, ".ply");
+#endif
 
         std::vector<uint8_t> blob;
         if (!read_file_bytes(in_path, blob)) {

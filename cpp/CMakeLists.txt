@@ -18,7 +18,35 @@ endif()
 # （交互 3 回の最小。data/work/grid/ab_native_x86_v20.log）だったので替えた。
 # 命令セットに依らないことは verify_suite の isa で、native で建てた cpp/build_native と比べて確かめる。
 set(PCC_MARCH "x86-64" CACHE STRING "-march に渡す値")
-add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=${PCC_MARCH};-Wall;-Wextra;-fwrapv;-ffp-contract=off>")
+option(PCC_STANDALONE "Build zero-dependency BitPCC CLI (pcc3) and 4D benchmark without LASzip/Zstd/GUDHI" OFF)
+find_package(Threads REQUIRED)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=${PCC_MARCH};-Wall;-Wextra;-fwrapv;-ffp-contract=off>")
+  else()
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-O3;-Wall;-Wextra;-fwrapv;-ffp-contract=off>")
+  endif()
+endif()
+
+if(PCC_STANDALONE)
+  add_library(pcc_standalone STATIC
+    wasm/las_wasm.cpp
+    src/frame.cpp
+    src/grid.cpp
+    src/normalize.cpp
+  )
+  target_include_directories(pcc_standalone PUBLIC include)
+  target_compile_definitions(pcc_standalone PUBLIC PCC3_NO_ZSTD PCC3_NO_LAS_STREAM)
+  target_link_libraries(pcc_standalone PUBLIC Threads::Threads)
+
+  add_executable(pcc3 src/pcc3_cli.cpp)
+  target_link_libraries(pcc3 PRIVATE pcc_standalone)
+
+  add_executable(pcc7_bench_dyn4d src/pcc7_bench_dyn4d.cpp)
+  target_include_directories(pcc7_bench_dyn4d PRIVATE include)
+  target_link_libraries(pcc7_bench_dyn4d PRIVATE Threads::Threads)
+  return()
+endif()
 
 set(LASZIP_ROOT "$ENV{HOME}/tools/laszip-install" CACHE PATH "LASzip install prefix")
 

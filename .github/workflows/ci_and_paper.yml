@@ -1,0 +1,81 @@
+name: BitPCC C++17 Determinism CI & Paper PDF
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang ninja-build
+
+      - name: Build BitPCC Standalone (GCC x86-64 + Clang native)
+        run: |
+          cmake -S cpp -B cpp/build_gcc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPCC_STANDALONE=ON -DCMAKE_CXX_COMPILER=g++ -DPCC_MARCH=x86-64
+          ninja -C cpp/build_gcc
+
+          cmake -S cpp -B cpp/build_clang -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPCC_STANDALONE=ON -DCMAKE_CXX_COMPILER=clang++ -DPCC_MARCH=native
+          ninja -C cpp/build_clang
+
+      - name: Run Zero-Dep Reproducibility & Cross-Compiler SHA-256 Audit
+        run: |
+          python3 scripts/verify_repro.py \
+            --build-dir cpp/build_gcc \
+            --compare-bin cpp/build_clang/pcc3
+
+  build-paper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LaTeX and Ghostscript
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            texlive-latex-base texlive-latex-recommended texlive-latex-extra \
+            texlive-fonts-recommended texlive-pictures texlive-science \
+            ghostscript lmodern
+
+      - name: Compile bitpcc_full_paper.tex (3 passes) and audit logs
+        run: |
+          cd paper
+          for pass in 1 2 3; do
+            pdflatex -interaction=nonstopmode -halt-on-error bitpcc_full_paper.tex > /dev/null
+          done
+          python3 - <<'EOF'
+          import re, sys
+          log = open('bitpcc_full_paper.log', encoding='utf-8', errors='ignore').read()
+          overfull = re.findall(r'Overfull \\hbox.*', log)
+          undef = re.findall(r'LaTeX Warning: (?:Reference|Citation).*undefined.*', log)
+          warns = re.findall(r'LaTeX Warning:.*', log)
+          print(f'TEX AUDIT [bitpcc_full_paper]: overfull={len(overfull)} undef={len(undef)} warns={len(warns)}')
+          for line in (overfull + undef + warns)[:25]:
+              print('  ', line)
+          if overfull or undef or warns:
+              sys.exit(1)
+          EOF
+
+      - name: Compress bitpcc_full_paper.pdf via Ghostscript
+        run: |
+          cd paper
+          gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.5 -dPDFSETTINGS=/prepress \
+             -dNOPAUSE -dQUIET -dBATCH -sOutputFile=bitpcc_full_paper.gs.pdf bitpcc_full_paper.pdf
+          mv bitpcc_full_paper.gs.pdf bitpcc_full_paper.pdf
+          ls -lh bitpcc_full_paper.pdf
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitpcc-paper-pdf
+          path: paper/bitpcc_full_paper.pdf
+          retention-days: 30
