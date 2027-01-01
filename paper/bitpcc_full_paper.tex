@@ -30,8 +30,8 @@
 
 \newtheorem{proposition}{Proposition}
 
-\title{\bfseries BitPCC: Zero-Weight, Pure-Integer, Bit-Exact Deterministic\\
-3D/4D Point Cloud Compression across CPU, CUDA, and WebAssembly}
+\title{\bfseries BitPCC: Zero-Weight, Pure-Integer Deterministic 3D/4D\\
+Point Cloud Compression across CPU, CUDA, and WebAssembly}
 \author{cetusk \\ \small Independent Research --- \texttt{github.com/cetusk/PCC-study}}
 \date{January 2027}
 
@@ -139,19 +139,19 @@ breaks bit-exact cross-ISA / CPU$\leftrightarrow$GPU interoperability.
   \node[box, minimum width=2.7cm] (in) {\textbf{Raw 3D/4D Input}\\PLY / LAS / LAZ\\KITTI \texttt{.bin} / 4D Seq.};
   \node[box, right=0.55cm of in, minimum width=2.8cm] (disp) {\textbf{Modality Dispatch}\\Order-Free / Blind Lattice\\Streaming / 4D OT};
 
-  \node[track, above right=0.45cm and 0.65cm of disp, minimum width=5.6cm] (t1) {\textbf{Track 1: Order-Free 3D Color \& Geometry}\\ \texttt{OctRG} (\texttt{RG-Flow} 8-Phase Octree) + \texttt{Lod-ARMA}\\(3-Ring ARMA + DEC Coons + 24-Knight + \texttt{CfL-3D} + \texttt{3D-LZ})};
-  \node[track, right=0.65cm of disp, minimum width=5.6cm] (t2) {\textbf{Track 2: Dynamic 4D Color \& LiDAR}\\ \texttt{BlockOT-4D} Non-Rigid Optimal Transport + \texttt{OctRG-4D}\\+\ \texttt{Temporal-Coons} + \texttt{sp\_td} + 1-Bit Aliasing Gate};
-  \node[track, below right=0.45cm and 0.65cm of disp, minimum width=5.6cm] (t3) {\textbf{Track 3: Order-Preserving Rotating \& Airborne LiDAR}\\ \texttt{SensorLattice} (Blind 2-Wave Projective + Q30 CORDIC)\\\texttt{RCCD-MoE} (Causal RLS + \texttt{IntRot3} + Out-of-Core BBox)};
+  \node[track, above right=0.45cm and 0.65cm of disp, text width=6.1cm] (t1) {\textbf{Track 1: Order-Free 3D Color \& Geometry}\\ \texttt{OctRG} (\texttt{RG-Flow} 8-Phase Octree) + \texttt{Lod-ARMA}\\(3-Ring ARMA + DEC Coons + 24-Knight + \texttt{CfL-3D} + \texttt{3D-LZ})};
+  \node[track, right=0.65cm of disp, text width=6.1cm] (t2) {\textbf{Track 2: Dynamic 4D Color \& LiDAR}\\ \texttt{BlockOT-4D} Non-Rigid Optimal Transport + \texttt{OctRG-4D}\\+\ \texttt{Temporal-Coons} + \texttt{sp\_td} + 1-Bit Aliasing Gate};
+  \node[track, below right=0.45cm and 0.65cm of disp, text width=6.1cm] (t3) {\textbf{Track 3: Order-Preserving Rotating \& Airborne LiDAR}\\ \texttt{SensorLattice} (Blind 2-Wave Projective + Q30 CORDIC)\\\texttt{RCCD-MoE} (Causal RLS + \texttt{IntRot3} + Out-of-Core BBox)};
 
-  \node[kern, right=0.65cm of t2, minimum width=3.5cm] (core) {\textbf{Pure-Integer Entropy}\\Adaptive Range / 11-bit rANS\\\textbf{Zero \texttt{libm} $\cdot$ Zero Weights}\\6-Way SHA-256 Identical\\(GCC/Clang $\equiv$ CUDA $\equiv$ WASM)};
+  \node[kern, right=0.85cm of t2, minimum width=3.5cm] (core) {\textbf{Pure-Integer Entropy}\\Adaptive Range / 11-bit rANS\\\textbf{Zero \texttt{libm} $\cdot$ Zero Weights}\\6-Way SHA-256 Identical\\(GCC/Clang $\equiv$ CUDA $\equiv$ WASM)};
 
   \draw[arr] (in) -- (disp);
-  \draw[arr] (disp.east) -- ++(0.28,0) |- (t1.west);
+  \draw[arr] (disp.east) -- ++(0.30,0) |- (t1.west);
   \draw[arr] (disp.east) -- (t2.west);
-  \draw[arr] (disp.east) -- ++(0.28,0) |- (t3.west);
-  \draw[arr] (t1.east) -- ++(0.28,0) |- (core.west);
+  \draw[arr] (disp.east) -- ++(0.30,0) |- (t3.west);
+  \draw[arr] (t1.east) -- ++(0.35,0) |- ([yshift=6pt]core.west);
   \draw[arr] (t2.east) -- (core.west);
-  \draw[arr] (t3.east) -- ++(0.28,0) |- (core.west);
+  \draw[arr] (t3.east) -- ++(0.35,0) |- ([yshift=-6pt]core.west);
 \end{tikzpicture}%
 }
 \caption{Unified \textbf{\texttt{BitPCC}} architecture. A single zero-weight, pure-integer C++17 / CUDA / WebAssembly engine dispatches static 3D color, dynamic 4D sequences, blind rotating LiDAR, and out-of-core airborne LiDAR through modality-matched predictors into deterministic pure-integer entropy coders with 6-way SHA-256 bit identity.}
@@ -503,7 +503,8 @@ identity.
 \caption{Dynamic 4D lossless benchmarks: (a)~8iVFB~v2 dynamic color ($4$ sequences $\times 8$ frames = $32$ frames, 1I+7P, $32/32$ exact, cross-ISA hash \texttt{353b89b27eec7f90}); (b)~KITTI \texttt{drive\_0001} dynamic LiDAR ($16$ frames across $4$ resolutions, $64/64$ exact, \textbf{4/4 wins} vs.\ G-PCC \texttt{v23}).}
 \label{tab:4d}
 \scriptsize
-\setlength{\tabcolsep}{4pt}
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{0.488\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrrr@{}}
 \toprule
 \multicolumn{7}{c}{\textbf{(a) 4D Dynamic Color (8iVFB~v2, 32 Frames)}} \\
@@ -516,8 +517,9 @@ Seq.\ (1I+7P) & Intra Tot & 4D Geom & 4D RGB & \textbf{4D Tot} & Saving & Gate \
 \texttt{longdress}   & 10.8228 & 0.6869 & 10.1361 & \textbf{10.8230} & $+$0.00\% & 0/7 \\
 \textbf{4-Seq Avg}   &  8.2810 & 0.7040 & 7.4473 &  \textbf{8.1512} & \textbf{$-$1.57\%} & 32/32 \\
 \bottomrule
-\end{tabular}
-\hfill
+\end{tabular}%
+}\hfill%
+\resizebox{0.488\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
 \multicolumn{6}{c}{\textbf{(b) 4D Dynamic LiDAR (KITTI \texttt{drive\_0001}, 16 Frames)}} \\
@@ -530,7 +532,8 @@ Res. & Unique Pts & G-PCC \texttt{v23} & \textbf{\texttt{BitPCC-4D}} & vs.\ G-PC
  1\,cm & 1,949,137 & 9.8776 & \textbf{9.7985} & \textbf{$-$0.80\%} & 0.39/1.73/1.73\,s \\
 \multicolumn{6}{r}{\emph{All 64/64 frames bit-exact; \texttt{x86-64} $\equiv$ \texttt{native} FNV-1a match.}} \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table*}
 
 \subsection{Order-Preserving Rotating LiDAR and TLS}\label{sec:eval_kitti}
@@ -616,7 +619,8 @@ with $24/24$ full-column + VLR/EVLR verification passes.
 \caption{Large-scale airborne LiDAR (ALS) lossless benchmarks (all columns + VLR/EVLR/ExtraBytes preserved bit-exactly) against \texttt{LASzip}: (a)~full 49.29M-point AHN4 tile; (b)~six 2M-point tiles (\texttt{max-1t}/\texttt{max-8t}/\texttt{fast-8t}, \textbf{6/6 wins} vs.\ \texttt{LASzip}).}
 \label{tab:als}
 \scriptsize
-\setlength{\tabcolsep}{3.8pt}
+\setlength{\tabcolsep}{3.4pt}
+\resizebox{0.488\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
 \multicolumn{6}{c}{\textbf{(a) Full 49.29M-Point AHN4 (17 Cols + ExtraBytes)}} \\
@@ -630,8 +634,9 @@ Mode & Size (MB) & bpp & vs.\ LAZ & Enc / Dec & Peak RSS \\
 \texttt{max-8t -{}-eps 32mm} & 219.20 & 35.570 & $-$50.16\% & 64.9\,s enc & --- \\
 \texttt{info} / \texttt{-{}-bbox} (11/99) & --- & --- & $10.5\times$ & \textbf{3.9\,ms} / 15.37\,s & 353.3\,MB \\
 \bottomrule
-\end{tabular}
-\hfill
+\end{tabular}%
+}\hfill%
+\resizebox{0.488\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
 \multicolumn{6}{c}{\textbf{(b) Six 2M-Point ALS Tiles (bpp; \texttt{fast-8t} Dec Time)}} \\
@@ -645,7 +650,8 @@ Tile (2M) & \texttt{LASzip} & \textbf{\texttt{max-1t}} & \textbf{\texttt{max-8t}
 \texttt{red-rocks}    & 20.857 & \textbf{18.404} & 18.525 & 19.097 (0.47\,s) & \textbf{$-$11.76\%} \\
 \texttt{autzen-2023}  & 86.496 & 79.134 & \textbf{79.121} & 83.118 (0.94\,s) & \textbf{$-$8.53\%} \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table*}
 
 \subsection{6-Way Cross-Architecture Bit Determinism}\label{sec:eval_det}
