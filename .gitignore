@@ -18,6 +18,7 @@
 !/python/exp_topology.py
 /scripts/*
 !/scripts/setup.sh
+!/scripts/verify_repro.py
 
 # ---- 実装と関係のないもの
 /claude_sandbox.bat
@@ -39,6 +40,8 @@ __pycache__/
 !/paper/pcc.pdf
 !/paper/coding.pdf
 !/paper/order.pdf
+!/paper/bitpcc_full_paper.tex
+!/paper/bitpcc_full_paper.pdf
 
 # ---- 符号化の出力
 *.pcc2

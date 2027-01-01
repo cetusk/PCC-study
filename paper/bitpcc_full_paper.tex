@@ -1,0 +1,746 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=17.5mm,columnsep=6mm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{4pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{9pt plus 2pt minus 2pt}
+
+\definecolor{pccblue}{HTML}{1B4F72}
+\definecolor{pccteal}{HTML}{117864}
+\definecolor{pccslate}{HTML}{2C3E50}
+\definecolor{pccamber}{HTML}{9A6700}
+\definecolor{pccbg}{HTML}{F4F7FA}
+
+\newtheorem{proposition}{Proposition}
+
+\title{\bfseries BitPCC: Zero-Weight, Pure-Integer, Bit-Exact Deterministic\\
+3D/4D Point Cloud Compression across CPU, CUDA, and WebAssembly}
+\author{cetusk \\ \small Independent Research --- \texttt{github.com/cetusk/PCC-study}}
+\date{January 2027}
+
+\begin{document}
+\twocolumn[
+\begin{@twocolumnfalse}
+\maketitle
+\begin{abstract}
+\noindent
+Lossless compression of real-world 3D and 4D point clouds faces a persistent
+four-way trade-off across compression ratio, sensor generality, hardware
+throughput, and cross-platform determinism. Standardized codecs such as MPEG
+G-PCC rely on hand-tuned tree or lifting predictors that leave substantial
+spatial, inter-channel, and temporal redundancy unexploited and require factory
+sensor calibration tables for rotating LiDAR; conversely, recent neural codecs
+depend on millions of floating-point weights, GPU inference, and non-deterministic
+arithmetic that break bit-exact cross-architecture decoding.
+
+We present \textbf{\texttt{BitPCC}}, a unified, zero-weight, pure-integer
+deterministic 3D/4D point cloud codec whose decoding path uses zero
+floating-point operations, zero \texttt{libm} calls, and zero external trained
+models---guaranteeing \textbf{6-way SHA-256 bit-exact archive identity} across
+GCC/Clang (\texttt{x86-64} and \texttt{native}), CUDA GPU, and Emscripten
+WebAssembly (\texttt{WASM32}), as well as strict thread-count invariance.
+\texttt{BitPCC} unifies five specialized pure-integer engines inside one
+streamable container (\texttt{.pcc3}):
+(1)~\texttt{OctRG}, an $8$-phase checkerboard steerable sparse-convolution
+octree with zero-overhead Real-Space Renormalization Group cross-scale weight
+flow (\texttt{RG-Flow});
+(2)~\texttt{Lod-ARMA}, a $3$-ring causal 3D spatial ARMA color codec combining
+signed innovation feedback into online integer NLMS, dense-manifold-gated
+Discrete Exterior Calculus (DEC) zero-curl Coons plaquettes, $24$-knight
+biharmonic filtering, pure-integer $2\times 2$ \texttt{CfL-3D}, and MDL-gated
+\texttt{3D-LZ};
+(3)~\texttt{BlockOT-4D} with \texttt{Temporal-Coons}, temporal-difference
+spread, and a $1$-bit phase-aliasing gate for dynamic 4D color and LiDAR
+sequences;
+(4)~\texttt{SensorLattice} (blind zero-calibration 2-wave checkerboard
+projective coding for order-preserving rotating LiDAR) and \texttt{RCCD-MoE}
+(ray-coupled context mixing with out-of-core streaming and $O(1)$ 3D BBox
+indexing for large airborne LiDAR); and
+(5)~shared \texttt{\_\_host\_\_ \_\_device\_\_} integer CUDA rANS engines
+featuring GPU-parallel \texttt{3D-LZ}, parallel 3D ARMA, and per-wave
+pure-\texttt{int64\_t} $7\times 7$ Ridge blending.
+
+Evaluated end-to-end with full container headers against official MPEG G-PCC
+\texttt{tmc13 v23.0-rc2} CTC and \texttt{LASzip}, \texttt{BitPCC} achieves:
+\textbf{8.0674\,bpp} on 8iVFB~v2 (\textbf{$-$12.25\%} vs.\ G-PCC; geometry
+\textbf{0.6272\,bpp}, surpassing CVPR'25 neural \texttt{RENO} without external
+weights) and \textbf{$-$18.58\%} across $7$ static color clouds (7/7 wins on
+both CPU and Tesla~T4 GPU at \textbf{10.0--14.9\,M\,pts/s});
+\textbf{4/4} resolution wins on 4D KITTI (\textbf{$-$0.80\%} to
+\textbf{$-$8.63\%}) and up to \textbf{$-$6.56\%} on dynamic 4D color with zero
+regression;
+\textbf{11.279\,bpp} blind order-preserving KITTI (\textbf{$-$26.44\%} vs.\
+calibrated order-destroying G-PCC at $3.0\times$ faster CPU decode and
+\textbf{145\,Hz} on T4 GPU); and \textbf{$-$34.90\%} vs.\ \texttt{LASzip} on
+49.29M-point AHN4 airborne LiDAR within \textbf{478\,MB} peak RSS (or
+\textbf{2.69\,s} E2E on T4 GPU).
+\end{abstract}
+\vspace{6pt}
+\end{@twocolumnfalse}
+]
+
+\section{Introduction}\label{sec:intro}
+
+Modern 3D sensing produces radically heterogeneous point clouds: dense voxelized
+volumetric avatars (8iVFB, Owlii), indoor RGB-D reconstructions (ScanNet),
+large-scale urban photogrammetry (SensatUrban), spinning $16$--$128$-beam
+automotive LiDAR (KITTI), and $50$-million-point multi-return airborne laser
+scanning (AHN3--5). Archival, autonomous-driving logging, digital twins, and
+browser-based inspection increasingly require \emph{bit-exact lossless}
+compression that is simultaneously: (i)~competitive with or superior to
+state-of-the-art neural codecs, (ii)~order-preserving when sensor scan order or
+raw binary containers must survive byte-for-byte, (iii)~out-of-core streamable
+with $O(1)$ spatial random access, and (iv)~strictly bit-deterministic across
+compilers, CPU ISAs, GPUs, and WebAssembly.
+
+Existing compression families satisfy only subsets of these goals:
+\begin{itemize}
+\item \textbf{Standardized tree/lifting codecs (MPEG G-PCC~\cite{gpcc},
+\texttt{LASzip}~\cite{laszip})} provide broad industrial compatibility, but
+rely on purely autoregressive (AR) local predictors, leave cross-scale and
+multi-ring color correlations untapped, drop point order in high-compression
+modes, and require external factory calibration tables for rotating LiDAR
+angular coding.
+\item \textbf{Neural point cloud codecs (\texttt{OctAttention}~\cite{octatt},
+\texttt{EHEM}~\cite{ehem}, \texttt{RENO}~\cite{reno}, \texttt{SPEM}~\cite{spem})}
+improve geometry bitrates via deep attention or sparse convolutions, yet rely
+on millions of external floating-point parameters, GPU inference, high decode
+latency ($0.4$--$2$\,Hz), and non-deterministic floating-point arithmetic that
+breaks bit-exact cross-ISA / CPU$\leftrightarrow$GPU interoperability.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  box/.style={draw=pccslate, rounded corners=3pt, fill=pccbg, align=center, inner sep=4.5pt, line width=0.65pt},
+  track/.style={draw=pccblue, rounded corners=3pt, fill=white, align=center, inner sep=4.5pt, line width=0.75pt},
+  kern/.style={draw=pccteal, rounded corners=3pt, fill=pccteal!8, align=center, inner sep=5pt, line width=0.85pt},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, pccslate}
+]
+  \node[box, minimum width=2.7cm] (in) {\textbf{Raw 3D/4D Input}\\PLY / LAS / LAZ\\KITTI \texttt{.bin} / 4D Seq.};
+  \node[box, right=0.55cm of in, minimum width=2.8cm] (disp) {\textbf{Modality Dispatch}\\Order-Free / Blind Lattice\\Streaming / 4D OT};
+
+  \node[track, above right=0.45cm and 0.65cm of disp, minimum width=5.6cm] (t1) {\textbf{Track 1: Order-Free 3D Color \& Geometry}\\ \texttt{OctRG} (\texttt{RG-Flow} 8-Phase Octree) + \texttt{Lod-ARMA}\\(3-Ring ARMA + DEC Coons + 24-Knight + \texttt{CfL-3D} + \texttt{3D-LZ})};
+  \node[track, right=0.65cm of disp, minimum width=5.6cm] (t2) {\textbf{Track 2: Dynamic 4D Color \& LiDAR}\\ \texttt{BlockOT-4D} Non-Rigid Optimal Transport + \texttt{OctRG-4D}\\+\ \texttt{Temporal-Coons} + \texttt{sp\_td} + 1-Bit Aliasing Gate};
+  \node[track, below right=0.45cm and 0.65cm of disp, minimum width=5.6cm] (t3) {\textbf{Track 3: Order-Preserving Rotating \& Airborne LiDAR}\\ \texttt{SensorLattice} (Blind 2-Wave Projective + Q30 CORDIC)\\\texttt{RCCD-MoE} (Causal RLS + \texttt{IntRot3} + Out-of-Core BBox)};
+
+  \node[kern, right=0.65cm of t2, minimum width=3.5cm] (core) {\textbf{Pure-Integer Entropy}\\Adaptive Range / 11-bit rANS\\\textbf{Zero \texttt{libm} $\cdot$ Zero Weights}\\6-Way SHA-256 Identical\\(GCC/Clang $\equiv$ CUDA $\equiv$ WASM)};
+
+  \draw[arr] (in) -- (disp);
+  \draw[arr] (disp.east) -- ++(0.28,0) |- (t1.west);
+  \draw[arr] (disp.east) -- (t2.west);
+  \draw[arr] (disp.east) -- ++(0.28,0) |- (t3.west);
+  \draw[arr] (t1.east) -- ++(0.28,0) |- (core.west);
+  \draw[arr] (t2.east) -- (core.west);
+  \draw[arr] (t3.east) -- ++(0.28,0) |- (core.west);
+\end{tikzpicture}%
+}
+\caption{Unified \textbf{\texttt{BitPCC}} architecture. A single zero-weight, pure-integer C++17 / CUDA / WebAssembly engine dispatches static 3D color, dynamic 4D sequences, blind rotating LiDAR, and out-of-core airborne LiDAR through modality-matched predictors into deterministic pure-integer entropy coders with 6-way SHA-256 bit identity.}
+\label{fig:arch}
+\end{figure*}
+
+We introduce \textbf{\texttt{BitPCC}} (Figure~\ref{fig:arch}), a single
+zero-weight C++17, CUDA, and WebAssembly codec built from first principles on
+pure-integer deterministic arithmetic (\texttt{-fwrapv -ffp-contract=off}, zero
+decode \texttt{libm}). \texttt{BitPCC} makes four core contributions:
+\begin{enumerate}
+\item \textbf{Zero-overhead cross-scale geometry \& 3-ring causal spatial ARMA
+color}: \texttt{OctRG} propagates $O_h$-equivariant sparse-convolution weights
+and Krichevsky--Trofimov (KT) tables across octree scales via real-space
+renormalization (\texttt{RG-Flow}), achieving \textbf{0.6272\,bpp} on 8iVFB~v2
+(surpassing CVPR'25 neural \texttt{RENO} at 0.630\,bpp without learned weights).
+\texttt{Lod-ARMA} introduces causal 3D innovation feedback alongside DEC
+zero-curl Coons plaquettes, $24$-knight biharmonic filtering, pure-integer
+\texttt{CfL-3D}, and MDL-gated \texttt{3D-LZ}, cutting total 7-cloud bitrate by
+\textbf{$-$18.58\%} vs.\ MPEG G-PCC~\texttt{v23}.
+\item \textbf{Measure-theoretic 4D optimal transport \& temporal-difference
+color coding}: \texttt{BlockOT-4D} absorbs non-rigid motion and LiDAR rolling
+shutter, beating G-PCC~\texttt{v23} across all $4/4$ KITTI resolutions
+(\textbf{$-$0.80\%} to \textbf{$-$8.63\%}). On 4D color, \texttt{Temporal-Coons}
+with temporal-difference spread (\texttt{sp\_td}) and a $1$-bit coherence gate
+saves up to \textbf{$-$6.56\%} with $0\%$ worst-case regression.
+\item \textbf{Blind order-preserving LiDAR \& out-of-core streaming}:
+\texttt{SensorLattice} blindly recovers rotating LiDAR hardware lattices
+without factory tables, achieving \textbf{11.279\,bpp} on KITTI
+(\textbf{$-$26.44\%} vs.\ calibrated G-PCC~\texttt{v23}, preserving $100\%$
+input order). \texttt{RCCD-MoE} streams $49.29$M airborne LiDAR points in
+$<478$\,MB RAM (\textbf{$-$34.90\%} vs.\ \texttt{LASzip}) with $3.9$\,ms index
+queries and $10.5\times$ faster 3D BBox partial decoding.
+\item \textbf{Massively parallel pure-integer GPU \& 6-way SHA-256 bit
+determinism}: Shared \texttt{\_\_host\_\_ \_\_device\_\_} integer rANS engines
+deliver \textbf{10.0--14.9\,M\,pts/s} RGB decoding (beating G-PCC on $7/7$
+clouds on GPU), \textbf{145\,Hz} rotating LiDAR decoding, and
+\textbf{99.0\,M\,pts/s} streaming LiDAR decoding on Tesla~T4---while remaining
+\textbf{SHA-256 bit-identical} across GCC/Clang (\texttt{x86-64}/\texttt{native}),
+CUDA, and \texttt{WASM32}.
+\end{enumerate}
+
+\section{Related Work}\label{sec:related}
+
+\paragraph{Standardized lossless codecs.}
+MPEG G-PCC (\texttt{tmc13 v23.0-rc2})~\cite{gpcc} combines octree or predictive
+geometry trees with angular calibration for LiDAR and RAHT/PredLift
+(PredT)~\cite{gpcc} for color/reflectance attributes. \texttt{LASzip}~\cite{laszip}
+dominates airborne LiDAR archiving via order-preserving per-column arithmetic
+coding of LAS/LAZ streams. \texttt{BitPCC} outperforms both across every tested
+modality while unifying order-free 3D, dynamic 4D, blind rotating LiDAR, and
+streaming LAS/LAZ inside one deterministic format.
+
+\paragraph{Neural and GPU point cloud compression.}
+Deep autoregressive octree codecs (\texttt{OctAttention}~\cite{octatt},
+\texttt{EHEM}~\cite{ehem}), sparse-tensor multi-scale models
+(\texttt{RENO}~\cite{reno}), and sensor-aware neural predictors
+(\texttt{SPEM}~\cite{spem}) achieve strong geometry rates using millions of
+learned parameters, but require GPU inference and floating-point matrix
+multiplies that lack cross-ISA bit reproducibility. Parallel asymmetric numeral
+systems (rANS)~\cite{rans} enable high-throughput GPU entropy decoding;
+\texttt{BitPCC} pairs persistent multi-lane $11$-bit integer rANS with
+pure-integer predictors (including GPU \texttt{3D-LZ}, parallel 3D ARMA, and
+pure-\texttt{int64\_t} Ridge regression) to achieve both GPU-class throughput and
+exact CPU$\equiv$GPU$\equiv$WASM bit identity.
+
+\section{Unified BitPCC Architecture}\label{sec:method}
+
+Every archive uses a chunked container (\texttt{.pcc3}) with a $v4$ footer
+storing per-chunk byte offsets, exact 3D bounding boxes, and source metadata
+(LAS/LAZ VLR/EVLR/ExtraBytes, raw KITTI IEEE-754 \texttt{-0.0f} masks, or PLY
+schemas). All arithmetic encoders/decoders and predictors compile with
+\texttt{-fwrapv -ffp-contract=off} and invoke zero \texttt{libm} functions on
+decode, ensuring identical bitstreams across compilers, CPU ISAs, CUDA, and
+WebAssembly.
+
+\subsection{Order-Free 3D Geometry: \texttt{OctRG} (\texttt{RG-Flow})}\label{sec:octrg}
+
+For static and dynamic order-free geometry, \texttt{BitPCC} encodes voxel
+occupancy top-down across octree refinement levels $d+1 \to d$ using an
+$8$-phase 3D checkerboard schedule ($\mathrm{ph}\in\{0,\dots,7\}$) that exposes
+full $360^\circ$ bilateral neighbor context within each level. Each bit is
+predicted by combining $48$-way $O_h$-equivariant Krichevsky--Trofimov (KT)
+context tables~\cite{kt} with online pure-integer $5\times 5\times 5$ sparse
+3D convolution experts ($10$ $O_h$-symmetric channels \texttt{conv\_oh} and $8$
+oriented channels \texttt{conv\_ori}, $180$ weights each).
+
+Resetting online weights at every scale forces the coder to repay cold-start
+regret $\propto \|w^{*(d)}\|_2^2/(2\eta)$ at every octree level. Viewing
+coarse-to-fine refinement as an inverse \emph{real-space renormalization group}
+step, \texttt{OctRG} preserves two lightweight parity-split snapshots at the
+end of Even ($\mathrm{ph}=3$) and Odd ($\mathrm{ph}=7$) waves:
+\begin{enumerate}
+\item $O_h$-equivariant weights \texttt{conv\_oh} propagate across scales to
+$\mathrm{ph}\in\{0,4\}$ of level $d-1$ via integer warm-scaling
+$w \leftarrow \lfloor \alpha w / 512 \rfloor$ ($\alpha=256$);
+\item oriented weights \texttt{conv\_ori} propagate across both scales and
+intra-level phases;
+\item $O_h$-symmetric KT count tables (\texttt{t\_oh}, \texttt{t\_oh2}) carry
+across scales under integer right-shift decay ($\gg 2$, $\times 1/4$), while
+raw non-$O_h$ tables reset per phase to preserve fine-scale specificity.
+\end{enumerate}
+This \texttt{RG-Flow} mechanism requires \textbf{0 extra header bits},
+\textbf{0.0\,ms} added runtime, and $\approx 250$\,KB of working RAM while
+improving geometry bitrate on $10/10$ evaluated clouds.
+
+\subsection{Order-Free 3D Color: \texttt{Lod-ARMA}}\label{sec:lodarma}
+
+Decoded 3D coordinates determine a unique deterministic Morton-ordered $3$-wave
+hybrid Level-of-Detail (LoD) hierarchy with zero side information. RGB tuples
+are mapped via exact lossless \texttt{YCoCg-R}~\cite{ycocg} with tight per-point
+dynamic bounds $[v_{\min},v_{\max}]$. Rather than relying solely on
+autoregressive (AR) neighbor color values, \texttt{Lod-ARMA} introduces
+\textbf{3-Ring Causal 3D Spatial ARMA} (Figure~\ref{fig:arma}): decoded signed
+prediction innovations $e_j = \mathrm{clip}(v_j - \hat{v}_j, -128, 128)$ are
+fed back alongside spatial color predictors into a $32$-regime pure-integer
+online NLMS blender (\texttt{SignedAffineBlend<13>}):
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  nd/.style={draw=pccslate, rounded corners=2.5pt, fill=pccbg, align=center, inner sep=3.5pt, line width=0.6pt},
+  hi/.style={draw=pccteal, rounded corners=2.5pt, fill=pccteal!10, align=center, inner sep=3.5pt, line width=0.75pt},
+  arr/.style={-{Stealth[length=1.9mm]}, thick, pccslate}
+]
+  \node[nd] (ar) {\textbf{AR Color Experts}\\DEC Zero-Curl Coons\\Joint-Coons (\texttt{recY,Cg})\\Edge 24-Knight Biharm.\\Pure-Int $2\times 2$ \texttt{CfL-3D}};
+  \node[hi, right=0.55cm of ar] (ma) {\textbf{3-Ring Spatial MA}\\Face $d^2{=}1$ ($\mathrm{arma}_f$)\\Edge $d^2{=}2$ ($\mathrm{arma}_e$)\\Knight Ring ($\mathrm{arma}_k$)\\Bilateral ($\mathrm{arma}_b$)};
+  \node[nd, below=0.5cm of $(ar.south)!0.5!(ma.south)$, minimum width=5.6cm] (nlms) {\textbf{Online Integer NLMS} (\texttt{SignedAffineBlend<13>}, 32 Regimes)\\+ MDL-Gated \texttt{3D-LZ Cap-6} Exact Neighbor Copy ($<2$\,ms Probe)};
+  \node[hi, below=0.45cm of nlms, minimum width=5.6cm] (ec) {\textbf{Bounded Context Mixer} (\texttt{YCoCg-R} $[v_{\min},v_{\max}]$)\\5-Expert Zero/Octave (Disagreement) $\cdot$ 4-Expert Sign (Innov.) $\cdot$ 2-Expert Mantissa};
+  \draw[arr] (ar.south) -- ++(0,-0.22) -| ([xshift=-1.4cm]nlms.north);
+  \draw[arr] (ma.south) -- ++(0,-0.22) -| ([xshift=1.4cm]nlms.north);
+  \draw[arr] (nlms) -- (ec);
+  \draw[arr, dashed, pccteal] (ec.east) -- ++(0.35,0) |- node[pos=0.25, right, align=left, font=\sffamily\tiny] {Decoded\\$e_j = v_j - \hat{v}_j$} (ma.east);
+\end{tikzpicture}%
+}
+\caption{Causal \textbf{\texttt{Lod-ARMA}} color pipeline. Signed prediction innovations $e_j$ from decoded neighbors feed back through three causal 3D rings into an online pure-integer NLMS blender paired with DEC zero-curl Coons plaquettes, $24$-knight biharmonic filtering, \texttt{CfL-3D}, and MDL-gated \texttt{3D-LZ}.}
+\label{fig:arma}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Three causal innovation rings + bilateral MA}: Mean signed
+innovations over face neighbors ($d^2=1$, $\mathrm{arma}_f$), edge neighbors
+($d^2=2$, $\mathrm{arma}_e$), $24$-knight / $6$-axis-$2$ outer-ring neighbors
+($\mathrm{arma}_k$), and a bilateral-weighted innovation average
+($\mathrm{arma}_b$). Signed NLMS weights automatically capture both positive
+spatial bias and checkerboard-phase anti-correlation at zero header cost.
+\item \textbf{DEC zero-curl Coons \& Joint-Coons plaquettes}: On dense
+cubical $2$-manifolds (gated via a $<1$\,ms pure-integer \texttt{is\_dense\_surface}
+probe so sparse aerial clouds incur zero overhead), discrete zero curl
+$(d^2 f)(\square_{a,b}) = 0$ yields causal parallelogram predictors
+$\hat{f}_{\text{para}}(x) = f(x+e_a) + f(x+e_b) - f(x+e_a+e_b)$ across all $12$
+decoded plaquettes, blended with edge-clamped MED weighting
+$w_e = \lfloor 256 / (4 + |f_a-f_d| + |f_b-f_d|)\rfloor$. Chroma channels add
+\texttt{recY}-guided ($C_g$) and $(\texttt{recY},\texttt{recCg})$-guided ($C_o$)
+Joint-Coons plaquettes plus exact pure-integer $2\times 2$ \texttt{CfL-3D}
+normal equations.
+\item \textbf{Edge-aware $24$-knight biharmonic \& MDL \texttt{3D-LZ Cap-6}}:
+Signed $24$-knight biharmonic weights anchored to the intervening face neighbor
+break non-negative convex-hull interpolation limits. Before residual coding, a
+$<2$\,ms Morton probe decides a $1$-bit MDL gate enabling exact $6$-candidate
+neighbor color copy (\texttt{3D-LZ Cap-6}), eliminating flat-surface and
+re-sampled texture residuals.
+\item \textbf{Bounded multi-expert residual coding}: Residuals are factorized
+within $[v_{\min},v_{\max}]$ (zero-bit sign/octave forcing near domain bounds)
+and coded via a $5$-expert logistic mixer for Zero/Octave bits (including
+inter-expert spread $\max-\min$), a $4$-expert mixer for Sign bits conditioned
+on neighbor innovation polarity, and a $2$-expert mixer for low-octave mantissa
+trees.
+\end{itemize}
+
+\subsection{Dynamic 4D Geometry and Color: \texttt{BlockOT-4D}}\label{sec:4d}
+
+To compress dynamic 4D LiDAR and volumetric color sequences without losing
+bit-exact determinism, \texttt{BitPCC} models frame $t-1$ as a discrete
+empirical measure $\mu_{t-1} = \sum_i \delta_{p_i}$ pushed forward by a
+piecewise-constant transport map $T = T_{\text{block}} \circ T_{\text{rigid}}$:
+\begin{equation}\label{eq:ot}
+T(p) = \tilde{p} + \Delta v_{b(\tilde{p})}\, s,\qquad
+\tilde{p} = \left\lfloor \frac{R_{Q16} p + 2^{15}}{2^{16}} \right\rfloor + t,
+\end{equation}
+where $(R_{Q16}, t)$ is a $36$-byte pure-integer Q16 rigid transform (blind
+6-DoF ICP + Horn quaternion~\cite{horn} on LiDAR; identity on volumetric color)
+and $\Delta v_b$ is a per-block integer displacement over deterministic
+Morton-ordered blocks ($8\times 8\times 4\,\mathrm{m}$ for LiDAR, $32^3$ voxels
+for 4D color). Block shifts are solved via $3$-scale coarse-to-fine discrete
+overlap maximization (joint geometry+color matching for 4D color) and coded in
+the same adaptive range coder ($\approx 0.011$--$0.019$\,bpp), simultaneously
+absorbing moving objects and $100$\,ms LiDAR rolling-shutter distortion.
+
+For dynamic 4D color sequences, \texttt{BitPCC} adds three mechanisms:
+(1)~\textbf{\texttt{Temporal-Coons}} prediction combining the motion-compensated
+previous voxel with the inverse-distance-weighted temporal difference of
+already-decoded spatial neighbors,
+$\hat{c}_t(x) = c_{t-1}(x') + \overline{\Delta_t c}_{\mathcal{N}(x)}$;
+(2)~\textbf{temporal-difference field spread} (\texttt{sp\_td}), replacing
+spatial spread $\mathrm{sp}_Y$ with $\min(\mathrm{sp}_Y, \mathrm{spread}(\Delta_t Y_{\mathcal{N}}))$
+under temporal lock so high-frequency static textures do not inflate temporal
+variance contexts; and
+(3)~\textbf{a $1$-bit pure-integer temporal coherence gate} requiring post-OT
+voxel overlap $\ge 20\%$ and temporal luma MAD $\le 9$, cleanly falling back to
+intra \texttt{BitPCC} whenever independent per-frame re-voxelization induces
+sub-voxel phase aliasing.
+
+\subsection{Order-Preserving Rotating and Airborne LiDAR}\label{sec:lidar}
+
+\paragraph{Blind rotating LiDAR (\texttt{SensorLattice}).}
+From raw integer $(X,Y,Z)$ alone---with \textbf{zero factory calibration
+tables} and \textbf{100\% input-order preservation}---\texttt{SensorLattice}
+infers laser ring count $R$, spin direction, azimuth ticks $N_{\text{tick}}$,
+range quantum $q_r$, ring elevation $\theta_b$, vertical offset $c_b$, and
+parallax $h_b$ (rejecting non-rotating clouds with $0\%$ false positives).
+Forward projection $(\text{ring } b, \text{tick } m, \text{range } r) \mapsto
+(\hat{X},\hat{Y},\hat{Z})$ uses pure-integer Q30 CORDIC (zero \texttt{libm}),
+coding only tiny integer snap residuals ($\approx 0.159$\,bpp). Rings are coded
+in a \textbf{2-wave even/odd checkerboard}: Wave~$0$ decodes even rings first,
+and Wave~$1$ predicts odd rings via pure-integer bidirectional projective
+inverse-range interpolation between adjacent even rings $(r_U, r_D)$,
+\begin{equation}\label{eq:proj}
+R_{\text{interp}} = \frac{1024\, r_U\, r_D}{(1024 - \alpha)\, r_D + \alpha\, r_U},
+\end{equation}
+which is exact on arbitrary planar surfaces and reduces prediction variance by
+$\approx 10\times$ relative to one-sided extrapolation, paired with an
+edge-triggered Pre-Octave $4$-Layer Palette. Reflectance intensity uses a
+zero-gated bimodal coder with online causal ring-diode gain calibration and
+parallax-compensated 2D checkerboard prediction.
+
+\paragraph{Large-scale airborne LiDAR (\texttt{RCCD-MoE} \& streaming).}
+Multi-return LAS/LAZ streams use Ray-Coupled Conditional Coordinate Decoding
+($Z \to (X,Y)$), pure-\texttt{\_\_int128} $2$-variable causal plane RLS,
+pure-integer $3$-Shear invertible rotation (\texttt{IntRot3}), a $2$-layer
+DSM/DTM spatial hash, and factorized fixed-point logistic context mixing
+(\texttt{LogisticMixer<6>} + \texttt{SseTable}). Out-of-core chunk streaming
+(\texttt{LasChunkReader}/\texttt{Writer}) bounds peak RAM below $480$\,MB on
+$49.29$M points, supports $O(1)$ metadata inspection (\texttt{info}), spatial
+partial decoding (\texttt{-{}-bbox}), and strictly bounded $L_2$ geometry error
+(\texttt{-{}-eps}) with bit-exact attributes and VLR/EVLR preservation.
+
+\subsection{Pure-Integer CUDA Acceleration and 6-Way Determinism}\label{sec:gpu}
+
+Every GPU profile (\texttt{-{}-profile gpu}) executes shared
+\texttt{\_\_host\_\_ \_\_device\_\_} integer kernels backed by $11$-bit
+static-CDF warp-interleaved rANS~\cite{rans} with zero $128$-bit divisions and
+zero floating-point operations, yielding bit-for-bit identical archives between
+CPU and CUDA builds:
+\begin{itemize}
+\item \textbf{Order-free 3D color (\texttt{OctGPU} + \texttt{RgbLodGPU})}:
+Per-wave GPU-parallel \texttt{3D-LZ Cap-6} exact copy decoding followed by
+\texttt{cub::DeviceScan::ExclusiveSum} stream compaction of misses, parallel
+$24$-knight biharmonic + DEC Coons/Joint-Coons + $2\times 2$ \texttt{CfL-3D} +
+parallel 3D spatial ARMA, per-wave pure-\texttt{int64\_t} Q18 $7\times 7$ Ridge
+blending ($42$\,B/wave, zero floats/zero \texttt{libm}), and $64$-context
+$256$-stream persistent rANS across $8$ warps.
+\item \textbf{Rotating LiDAR (\texttt{SensorLattice-GPU})}: Wave-parallel
+$128$--$512$-stream rANS across independent rings and azimuth segments.
+\item \textbf{Streaming LiDAR (\texttt{Warp-rANS})}: Physical-DAG register
+prediction + $128$-lane $11$-bit warp-interleaved rANS ($24$\,KB shared-memory
+LUT, $32{,}768$ points/block), alongside a fully GPU-parallel order-free octree
+(\texttt{GPU-Oct+IDCM}) for ultra-high-throughput geometry decoding.
+\end{itemize}
+
+\section{Experimental Evaluation}\label{sec:eval}
+
+All bitrates are \emph{end-to-end serialized container measurements} (including
+headers, footers, metadata, and VLR/EVLR/ExtraBytes) compiled with
+\texttt{-O3 -fwrapv -ffp-contract=off}. Baselines are official MPEG G-PCC
+\texttt{tmc13 v23.0-rc2} CTC Lossless~\cite{gpcc} and \texttt{LASzip}~\cite{laszip}.
+GPU benchmarks run on a single NVIDIA Tesla~T4 (\texttt{sm\_75}, CUDA~13.0).
+
+\begin{table*}[t]
+\centering
+\caption{End-to-end static 3D color compression (\texttt{-{}-order-free}, bpp including full container headers) against official MPEG G-PCC \texttt{tmc13 v23.0-rc2} CTC across 7 real datasets. Both \texttt{BitPCC} (CPU) and \texttt{BitPCC-GPU} (Tesla~T4) beat G-PCC on \textbf{7/7 datasets} with $7/7$ multiset-exact verification and 6-way SHA-256 identity.}
+\label{tab:static}
+\scriptsize
+\setlength{\tabcolsep}{4.3pt}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Dataset & G-PCC \texttt{v23} & \multicolumn{3}{c}{\textbf{\texttt{BitPCC} (CPU \texttt{max})}} & vs.\ G-PCC & \multicolumn{3}{c}{\textbf{\texttt{BitPCC-GPU} (Tesla~T4)}} & GPU vs.\ G-PCC \\
+\cmidrule(lr){3-5}\cmidrule(lr){7-9}
+ & Total & Geom (\texttt{OctRG}) & RGB (\texttt{ARMA}) & \textbf{Total} & $\Delta$ (\%) & GPU RGB & \textbf{GPU Total} & T4 RGB Speed & $\Delta$ (\%) \\
+\midrule
+\texttt{longdress\_10}   & 12.299 & 0.6201 & 10.1350 & \textbf{10.7582} & \textbf{$-$12.53\%} & 10.6547 & \textbf{11.4328} & 14.3\,M/s & $-$7.04\% \\
+\texttt{loot\_10}        &  6.769 & 0.5810 &  5.4076 &  \textbf{5.9919} & \textbf{$-$11.48\%} &  5.8880 &  \textbf{6.6305} & 14.8\,M/s & $-$2.05\% \\
+\texttt{redandblack\_10} & 10.032 & 0.6964 &  8.1663 &  \textbf{8.8663} & \textbf{$-$11.62\%} &  8.6691 &  \textbf{9.5302} & 12.0\,M/s & $-$5.00\% \\
+\texttt{soldier\_10}     &  7.673 & 0.6121 &  6.0387 &  \textbf{6.6533} & \textbf{$-$13.29\%} &  6.5368 &  \textbf{7.2932} & 13.6\,M/s & $-$4.95\% \\
+\textbf{8iVFB~v2 Avg}    & \textbf{9.193} & \textbf{0.6274}$^\dagger$ & \textbf{7.4369} & \textbf{8.0674} & \textbf{$-$12.25\%} & \textbf{7.9372} & \textbf{8.7217} & 12.0--14.8\,M/s & \textbf{$-$5.13\%} \\
+\midrule
+\texttt{dancer\_11} (2.59M) &  8.379 & 0.4859 &  6.0704 &  \textbf{6.5574} & \textbf{$-$21.74\%} &  6.6210 &  \textbf{7.2050} & 14.9\,M/s & $-$14.00\% \\
+\texttt{scannet\_033}    & 14.120 & 3.3105 &  4.7056 &  \textbf{8.0207} & \textbf{$-$43.20\%} &  6.0415 & \textbf{10.2501} & 14.1\,M/s & $-$27.41\% \\
+\texttt{sensat\_040}     & 15.430 & 3.4787 & 10.4948 & \textbf{13.9775} &  \textbf{$-$9.41\%} & 11.2218 & \textbf{15.1966} & 10.0\,M/s &  $-$1.51\% \\
+\midrule
+\textbf{7-Cloud Mean}    & \textbf{10.672} & \textbf{1.3978} & \textbf{7.2883} & \textbf{8.6893} & \textbf{$-$18.58\%} & \textbf{7.9476}$^\ddagger$ & \textbf{9.6483} & \textbf{10.0--14.9\,M/s} & \textbf{$-$9.59\%} \\
+\bottomrule
+\end{tabular}
+\\[2pt]
+{\scriptsize $^\dagger$Standalone \texttt{OctRG} 8iVFB geometry is \textbf{0.6272\,bpp}, outperforming CVPR'25 neural \texttt{RENO} (0.630\,bpp~\cite{reno}) with zero external learned weights.\\
+$^\ddagger$GPU RGB mean \textbf{7.9476\,bpp} beats G-PCC PredT RGB mean (9.0844\,bpp) by \textbf{$-$12.52\%} with 7/7 wins and CPU$\equiv$CUDA SHA-256 bit identity.}
+\end{table*}
+
+\subsection{Static 3D Color Point Clouds (CPU and GPU)}\label{sec:eval_static}
+
+Table~\ref{tab:static} summarizes the $7$-cloud benchmark spanning dense
+volumetric humans (8iVFB~v2~\cite{8ivfb}, Owlii \texttt{dancer\_11}), indoor
+RGB-D (\texttt{ScanNet}~\cite{scannet}), and urban photogrammetry
+(\texttt{SensatUrban}~\cite{sensat}):
+\begin{itemize}
+\item \textbf{CPU \texttt{max}}: \texttt{BitPCC} beats G-PCC~\texttt{v23} on
+\textbf{7/7 clouds} by \textbf{$-$18.58\%} on average (\textbf{$-$12.25\%} on
+8iVFB~v2, \textbf{$-$21.74\%} on \texttt{dancer\_11}, \textbf{$-$43.20\%} on
+\texttt{scannet\_033}, and \textbf{$-$9.41\%} on \texttt{sensat\_040}),
+pushing \texttt{loot\_10} below 6\,bpp (\textbf{5.9919\,bpp}). Standalone
+\texttt{OctRG} achieves \textbf{0.6272\,bpp} on 8iVFB~v2 geometry---surpassing
+the CVPR'25 neural codec \texttt{RENO} ($0.630$\,bpp~\cite{reno}) without any
+trained weights or GPU inference.
+\item \textbf{CUDA GPU (\texttt{-{}-profile gpu})}: \texttt{BitPCC-GPU} also
+outperforms G-PCC~\texttt{v23} on \textbf{7/7 datasets} (\textbf{$-$9.59\%}
+total, \textbf{$-$12.52\%} RGB vs.\ PredT, \textbf{$-$27.41\%} on
+\texttt{scannet\_033}) while decoding RGB at \textbf{10.0--14.9\,M\,pts/s} on
+Tesla~T4 ($41$--$174$\,ms/cloud) with exact CPU$\equiv$CUDA SHA-256 identity.
+\end{itemize}
+
+\subsection{Dynamic 4D Color and 4D Automotive LiDAR}\label{sec:eval_4d}
+
+Table~\ref{tab:4d} reports both dynamic 4D benchmarks:
+\begin{itemize}
+\item \textbf{Dynamic 4D color (8iVFB~v2, $4\times 8 = 32$ frames)}:
+\texttt{BlockOT-4D} + \texttt{Temporal-Coons} + \texttt{sp\_td} reduces
+\texttt{soldier} bitrate by \textbf{$-$6.56\%} (geometry \textbf{$-$7.87\%})
+and improves \texttt{loot} ($-0.65\%$) and \texttt{redandblack} ($-0.22\%$). On
+fast-spinning \texttt{longdress}, where independent per-frame voxelization
+creates sub-voxel phase aliasing ($\text{tMAD}=13.09$), the $1$-bit temporal
+coherence gate cleanly selects Intra on $7/7$ P-frames with $+0.00\%$
+regression. All $32/32$ frames verify bit-exact and share identical aggregate
+hash \texttt{353b89b27eec7f90} across GCC \texttt{x86-64} and Clang
+\texttt{native}.
+\item \textbf{Dynamic 4D KITTI LiDAR (\texttt{drive\_0001}, $16$ frames $\times
+4$ resolutions)}: \texttt{BlockOT-4D} + \texttt{OctRG} outperforms official
+MPEG G-PCC~\texttt{v23} across \textbf{all 4/4 resolutions} ($10$\,cm:
+\textbf{$-$8.62\%}, $5$\,cm: \textbf{$-$8.63\%}, $2$\,cm: \textbf{$-$3.84\%},
+$1$\,cm: \textbf{$-$0.80\%}) with $64/64$ exact frames and cross-ISA hash
+identity.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Dynamic 4D lossless benchmarks: (a)~8iVFB~v2 dynamic color ($4$ sequences $\times 8$ frames = $32$ frames, 1I+7P, $32/32$ exact, cross-ISA hash \texttt{353b89b27eec7f90}); (b)~KITTI \texttt{drive\_0001} dynamic LiDAR ($16$ frames across $4$ resolutions, $64/64$ exact, \textbf{4/4 wins} vs.\ G-PCC \texttt{v23}).}
+\label{tab:4d}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\multicolumn{7}{c}{\textbf{(a) 4D Dynamic Color (8iVFB~v2, 32 Frames)}} \\
+\midrule
+Seq.\ (1I+7P) & Intra Tot & 4D Geom & 4D RGB & \textbf{4D Tot} & Saving & Gate \\
+\midrule
+\texttt{soldier}     &  6.9993 & 0.5932 & 5.9468 &  \textbf{6.5399} & \textbf{$-$6.56\%} & 7/7 \\
+\texttt{loot}        &  6.1902 & 0.6494 & 5.5008 &  \textbf{6.1502} & $-$0.65\% & 7/7 \\
+\texttt{redandblack} &  9.1119 & 0.8865 & 8.2053 &  \textbf{9.0918} & $-$0.22\% & 7/7 \\
+\texttt{longdress}   & 10.8228 & 0.6869 & 10.1361 & \textbf{10.8230} & $+$0.00\% & 0/7 \\
+\textbf{4-Seq Avg}   &  8.2810 & 0.7040 & 7.4473 &  \textbf{8.1512} & \textbf{$-$1.57\%} & 32/32 \\
+\bottomrule
+\end{tabular}
+\hfill
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\multicolumn{6}{c}{\textbf{(b) 4D Dynamic LiDAR (KITTI \texttt{drive\_0001}, 16 Frames)}} \\
+\midrule
+Res. & Unique Pts & G-PCC \texttt{v23} & \textbf{\texttt{BitPCC-4D}} & vs.\ G-PCC & 1f OT/Enc/Dec \\
+\midrule
+10\,cm & 1,028,050 & 3.8907 & \textbf{3.5553} & \textbf{$-$8.62\%} & 0.13/0.39/0.38\,s \\
+ 5\,cm & 1,500,989 & 5.1304 & \textbf{4.6877} & \textbf{$-$8.63\%} & 0.20/0.76/0.75\,s \\
+ 2\,cm & 1,889,403 & 7.3938 & \textbf{7.1095} & \textbf{$-$3.84\%} & 0.38/1.32/1.29\,s \\
+ 1\,cm & 1,949,137 & 9.8776 & \textbf{9.7985} & \textbf{$-$0.80\%} & 0.39/1.73/1.73\,s \\
+\multicolumn{6}{r}{\emph{All 64/64 frames bit-exact; \texttt{x86-64} $\equiv$ \texttt{native} FNV-1a match.}} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Order-Preserving Rotating LiDAR and TLS}\label{sec:eval_kitti}
+
+Table~\ref{tab:kitti} evaluates \texttt{SensorLattice} across all $108$ frames
+($13{,}178{,}862$ points, $1$\,mm integer lattice) of KITTI
+\texttt{drive\_0001}~\cite{kitti}:
+\begin{itemize}
+\item \textbf{Superior rate with zero calibration and $100\%$ order
+preservation}: \texttt{BitPCC max} achieves \textbf{6.899\,bpp} geometry
+(header $0.111$, $\Delta m$ $0.273$, $\Delta r$ $6.356$, Q30 CORDIC snap
+$0.159$\,bpp) and \textbf{4.380\,bpp} reflectance = \textbf{11.279\,bpp}
+($11.35\times$ lossless, exact raw \texttt{.bin} SHA-256). Against official
+G-PCC~\texttt{v23 PredGeom+Angular} supplied with ground-truth $64$-beam
+factory calibration and allowed to destroy point order ($15.333$\,bpp),
+\texttt{BitPCC} saves \textbf{$-$34.92\%} geometry and \textbf{$-$26.44\%}
+total bits at \textbf{$3.0\times$ faster} single-core CPU decode ($12.0$\,Hz
+full / $18.0$\,Hz geometry).
+\item \textbf{Real-time GPU speed}: \texttt{BitPCC-GPU} ($128$ streams) attains
+$7.596$\,bpp geometry ($12.748$\,bpp total) at $110.8$\,Hz CPU / $72.8$\,Hz T4;
+with $512$ streams, geometry decodes at \textbf{145.0\,Hz} ($17.7$\,M\,pts/s
+kernel, $131.2$\,Hz E2E) on T4 with CPU$\equiv$CUDA bit identity.
+\item \textbf{Cross-sensor generalization \& TLS}: Blind lattice identification
+recovers exact hardware geometry across Ouster OS1-128 ($5.822$\,bpp),
+Velodyne VLP-16 ($4.829$\,bpp), HDL-32E ($4.739$\,bpp), and Hesai Pandar-64
+($4.770$\,bpp), while rejecting non-rotating airborne/random/planar clouds with
+$0\%$ false positives. On terrestrial TLS (\texttt{posidonia.laz}, 258k pts w/
+RGB), \texttt{BitPCC} reaches $78.78$\,bpp order-preserving ($-6.68\%$ vs.\
+\texttt{LASzip} $84.42$\,bpp) and $62.64$\,bpp order-free ($-20.5\%$).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Rotating LiDAR lossless coding on KITTI \texttt{drive\_0001} (108 frames, 13.18M pts, 1\,mm). \texttt{BitPCC} requires zero calibration and preserves $100\%$ raw \texttt{.bin} point order.}
+\label{tab:kitti}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}lccrrrr@{}}
+\toprule
+Codec / Mode & Order & Calib. & Geom & Int. & Total & Decode \\
+\midrule
+Raw KITTI \texttt{.bin} & Yes & --- & 96.000 & 32.000 & 128.000 & --- \\
+G-PCC \texttt{v23} Octree & No & No & 20.942 & --- & --- & 4.6\,Hz \\
+G-PCC \texttt{v23} PredG+Ang & No & Yes & 10.600 & 4.733 & 15.333 & 4.1\,Hz \\
+\textbf{\texttt{BitPCC-GPU} (512st)} & \textbf{Yes} & \textbf{No} & \textbf{7.998} & --- & --- & \textbf{145.0\,Hz} \\
+\textbf{\texttt{BitPCC-GPU} (128st)} & \textbf{Yes} & \textbf{No} & \textbf{7.596} & 5.152 & \textbf{12.748} & 72.8\,Hz \\
+\textbf{\texttt{BitPCC} \texttt{fast}} & \textbf{Yes} & \textbf{No} & \textbf{6.938} & \textbf{4.380} & \textbf{11.318} & 24.4\,Hz \\
+\textbf{\texttt{BitPCC} \texttt{max}} & \textbf{Yes} & \textbf{No} & \textbf{6.899} & \textbf{4.380} & \textbf{11.279} & 18.0\,Hz \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Large-Scale Airborne LiDAR and Out-of-Core Streaming}\label{sec:eval_als}
+
+Table~\ref{tab:als} presents full-scale multi-return ALS evaluation across a
+$49.29$M-point AHN4 tile ($17$ columns + ExtraBytes, $439.74$\,MB \texttt{LAZ})
+and six $2$M-point production tiles (\texttt{AHN3/4/5}, \texttt{workshop},
+\texttt{red-rocks}, \texttt{autzen-2023}):
+\begin{itemize}
+\item \textbf{49.29M AHN4 streaming}: \texttt{BitPCC max-8t} compresses
+$439.74$\,MB \texttt{LAZ} down to \textbf{286.28\,MB} (\textbf{46.463\,bpp},
+\textbf{$-$34.90\%} / $-153.5$\,MB) within \textbf{477.9\,MB} peak RSS
+($353.6$\,MB unpack, $21$--$25\times$ less memory than in-memory loading).
+\texttt{fast-8t} decodes all $49.29$M points in \textbf{68.8\,s} ($-31.04\%$
+vs.\ \texttt{LAZ}) at $410.9$\,MB RSS; \texttt{BitPCC-GPU} decodes all $17$
+columns in \textbf{2.69\,s} E2E ($1.22$\,s kernel, $40.3$\,M\,pts/s, $-20.2\%$
+vs.\ \texttt{LAZ}; geometry alone $92.0$\,M\,pts/s, and \texttt{GPU-Oct+IDCM}
+$158.8$\,M\,pts/s). Footer indexing serves \texttt{info} in \textbf{3.9\,ms}
+and $50\times 50$\,m \texttt{-{}-bbox} partial extraction ($107{,}698$ pts,
+$11/99$ chunks) in \textbf{15.37\,s} ($10.5\times$ faster). Bounded-error
+\texttt{-{}-eps} ($4$--$32$\,mm, bit-exact attributes) reaches
+\textbf{41.09--35.57\,bpp} ($-42.4\%$ to $-50.2\%$).
+\item \textbf{Six $2$M ALS tiles}: \texttt{BitPCC} beats \texttt{LASzip} on
+\textbf{6/6 tiles} by \textbf{$-$8.51\%} to \textbf{$-$34.80\%} while
+\texttt{fast-8t} decodes $8.7$--$13.4\times$ faster ($0.47$--$0.94$\,s/tile),
+with $24/24$ full-column + VLR/EVLR verification passes.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Large-scale airborne LiDAR (ALS) lossless benchmarks (all columns + VLR/EVLR/ExtraBytes preserved bit-exactly) against \texttt{LASzip}: (a)~full 49.29M-point AHN4 tile; (b)~six 2M-point tiles (\texttt{max-1t}/\texttt{max-8t}/\texttt{fast-8t}, \textbf{6/6 wins} vs.\ \texttt{LASzip}).}
+\label{tab:als}
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\multicolumn{6}{c}{\textbf{(a) Full 49.29M-Point AHN4 (17 Cols + ExtraBytes)}} \\
+\midrule
+Mode & Size (MB) & bpp & vs.\ LAZ & Enc / Dec & Peak RSS \\
+\midrule
+\texttt{LASzip} 1.4 & 439.74 & 71.369 & --- & --- & --- \\
+\textbf{\texttt{BitPCC} \texttt{max-8t}} & \textbf{286.28} & \textbf{46.463} & \textbf{$-$34.90\%} & 221.5 / 161.9\,s & 477.9\,MB \\
+\textbf{\texttt{BitPCC} \texttt{fast-8t}} & 303.26 & 49.217 & $-$31.04\% & 99.7 / 68.8\,s & \textbf{410.9\,MB} \\
+\textbf{\texttt{BitPCC} \texttt{gpu} (T4)} & 350.87 & 56.950 & $-$20.20\% & \textbf{3.57 / 2.69\,s} & GPU \\
+\texttt{max-8t -{}-eps 32mm} & 219.20 & 35.570 & $-$50.16\% & 64.9\,s enc & --- \\
+\texttt{info} / \texttt{-{}-bbox} (11/99) & --- & --- & $10.5\times$ & \textbf{3.9\,ms} / 15.37\,s & 353.3\,MB \\
+\bottomrule
+\end{tabular}
+\hfill
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\multicolumn{6}{c}{\textbf{(b) Six 2M-Point ALS Tiles (bpp; \texttt{fast-8t} Dec Time)}} \\
+\midrule
+Tile (2M) & \texttt{LASzip} & \textbf{\texttt{max-1t}} & \textbf{\texttt{max-8t}} & \textbf{\texttt{fast-8t}} (dec) & vs.\ LAZ \\
+\midrule
+\texttt{AHN4} (17+EB) & 71.250 & \textbf{46.453} & 47.018 & 48.966 (0.88\,s) & \textbf{$-$34.80\%} \\
+\texttt{AHN3} (14)    & 52.427 & 46.651 & \textbf{46.592} & 49.124 (0.80\,s) & \textbf{$-$11.13\%} \\
+\texttt{AHN5} (14)    & 56.370 & \textbf{49.237} & 49.714 & 52.974 (0.87\,s) & \textbf{$-$12.65\%} \\
+\texttt{workshop}     & 34.505 & \textbf{27.852} & 27.963 & 29.337 (0.59\,s) & \textbf{$-$19.28\%} \\
+\texttt{red-rocks}    & 20.857 & \textbf{18.404} & 18.525 & 19.097 (0.47\,s) & \textbf{$-$11.76\%} \\
+\texttt{autzen-2023}  & 86.496 & 79.134 & \textbf{79.121} & 83.118 (0.94\,s) & \textbf{$-$8.53\%} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{6-Way Cross-Architecture Bit Determinism}\label{sec:eval_det}
+
+Because every decoding kernel and context updater uses pure integer arithmetic
+with \texttt{-fwrapv -ffp-contract=off} and zero \texttt{libm}:
+\begin{enumerate}
+\item \textbf{4-way native compiler/ISA identity}: GCC~13.3
+(\texttt{x86-64}, \texttt{native}) and Clang~18.1 (\texttt{x86-64},
+\texttt{native}) produce identical \texttt{.pcc3} SHA-256 digests across $22/22$
+automated regression checks (LAS/EVLR/ExtraBytes, KITTI \texttt{.bin}, PLY,
+order-free, and bounded \texttt{-{}-eps}).
+\item \textbf{CPU $\equiv$ CUDA identity}: All GPU profiles (\texttt{OctGPU +
+RgbLodGPU} on $7/7$ color clouds, \texttt{SensorLattice-GPU} on $108/108$ KITTI
+frames, and \texttt{Warp-rANS} on $7/7$ ALS/KITTI tests) yield exact SHA-256
+agreement and bi-directional CPU$\leftrightarrow$CUDA cross-decoding.
+\item \textbf{WASM32 $\equiv$ Native x86-64 identity}: Compiling the C++17
+engine with Emscripten LLVM to \texttt{WASM32} produces identical SHA-256
+archives across $6/6$ test datasets (\texttt{PLY}, \texttt{KITTI .bin},
+\texttt{LAS}, \texttt{loot\_10}, \texttt{longdress\_10}, \texttt{scannet\_033}),
+enabling zero-install browser verification.
+\item \textbf{Thread-count invariance}: \texttt{-{}-threads 1 == 4 == 8}
+produces bit-identical outputs on both in-memory and streaming modes.
+\end{enumerate}
+
+\section{Limitations and Conclusion}\label{sec:conc}
+
+\paragraph{Limitations.}
+Three boundaries remain:
+(1)~on fast-spinning dynamic volumetric captures (\texttt{longdress}),
+independent per-frame re-voxelization induces sub-voxel phase aliasing that
+caps inter-frame color gains even under optimal block transport (handled safely
+by our $1$-bit gate with $0\%$ regression);
+(2)~on dense static clouds, single-thread CPU \texttt{max} coding prioritizes
+minimal bitrate over sub-second latency, whereas interactive or real-time
+workloads should select \texttt{-{}-profile fast} or \texttt{-{}-profile gpu};
+and (3)~native \texttt{.laz} streaming decompression currently relies on
+\texttt{LASzip}, while our zero-dependency standalone build handles
+\texttt{.ply}, KITTI \texttt{.bin}, and uncompressed \texttt{.las}~1.0--1.4
+directly.
+
+\paragraph{Conclusion.}
+\texttt{BitPCC} demonstrates that state-of-the-art 3D and 4D lossless point
+cloud compression need not sacrifice determinism, portability, or sensor
+generality for learned floating-point weights. By unifying \texttt{OctRG}
+cross-scale renormalization, $3$-ring causal 3D spatial ARMA with DEC Coons
+plaquettes, \texttt{BlockOT-4D} optimal transport, blind \texttt{SensorLattice}
+projective coding, out-of-core \texttt{RCCD-MoE} streaming, and pure-integer
+CUDA rANS in a single zero-weight C++17 codebase, \texttt{BitPCC} outperforms
+MPEG G-PCC~\texttt{v23} and \texttt{LASzip} across every evaluated 3D/4D
+modality while maintaining 6-way SHA-256 bit-exact identity across CPU, CUDA,
+and WebAssembly.
+
+\begin{thebibliography}{14}
+\scriptsize
+\setlength{\itemsep}{1.5pt}
+\bibitem{gpcc}
+MPEG 3DG, ``G-PCC codec description and reference software (\texttt{tmc13 v23.0-rc2}),''
+\emph{ISO/IEC 23090-9}, 2024.
+\bibitem{laszip}
+M.~Isenburg, ``LASzip: Lossless compression of LiDAR data,''
+\emph{Photogramm.\ Eng.\ Remote Sens.}, vol.~79, no.~2, pp.~209--217, 2013.
+\bibitem{octatt}
+C.~Fu, G.~Li, R.~Song, W.~Gao, and S.~Liu, ``OctAttention: Octree-based
+large-scale contexts model for point cloud compression,'' \emph{AAAI}, 2022.
+\bibitem{ehem}
+R.~Song, C.~Fu, S.~Liu, and G.~Li, ``Efficient hierarchical entropy model for
+learned point cloud compression,'' \emph{IEEE CVPR}, 2023.
+\bibitem{reno}
+K.~You, T.~Chen, D.~Ding, M.~Chen, and Z.~Ma, ``RENO: Real-time neural
+compression for 3D LiDAR point clouds,'' \emph{IEEE CVPR}, 2025.
+\bibitem{spem}
+X.~Zhang \emph{et al.}, ``SPEM: Sensor-aware predictive entropy model for
+lossless LiDAR compression,'' \emph{arXiv:2611.16212}, 2026.
+\bibitem{rans}
+J.~Duda, ``Asymmetric numeral systems: Entropy coding combining speed of
+Huffman coding with compression rate of arithmetic coding,'' \emph{arXiv:1311.2540}, 2013.
+\bibitem{kt}
+R.~E. Krichevsky and V.~K. Trofimov, ``The performance of universal encoding,''
+\emph{IEEE Trans.\ Inf.\ Theory}, vol.~27, no.~2, pp.~199--207, 1981.
+\bibitem{ycocg}
+H.~Malvar and G.~Sullivan, ``YCoCg-R: A color space with RGB reversibility and
+low dynamic range,'' \emph{JVT-I014}, 2003.
+\bibitem{horn}
+B.~K.~P. Horn, ``Closed-form solution of absolute orientation using unit
+quaternions,'' \emph{J.\ Opt.\ Soc.\ Am.\ A}, vol.~4, no.~4, pp.~629--642, 1987.
+\bibitem{8ivfb}
+E.~d'Eon, B.~Harrison, T.~Myers, and P.~A. Chou, ``8i voxelized full bodies ---
+a voxelized point cloud dataset,'' \emph{ISO/IEC JTC1/SC29/WG11 M40059}, 2017.
+\bibitem{scannet}
+A.~Dai, A.~X. Chang, M.~Savva, M.~Halber, T.~Funkhouser, and M.~Nie{\ss}ner,
+``ScanNet: Richly-annotated 3D reconstructions of indoor scenes,'' \emph{IEEE CVPR}, 2017.
+\bibitem{sensat}
+Q.~Hu, B.~Yang, S.~Khalid, W.~Xiao, N.~Trigoni, and A.~Markham,
+``SensatUrban: Learning semantics from urban-scale photogrammetric point clouds,''
+\emph{Int.\ J.\ Comput.\ Vis.}, vol.~130, pp.~316--343, 2022.
+\bibitem{kitti}
+A.~Geiger, P.~Lenz, C.~Stiller, and R.~Urtasun, ``Vision meets robotics: The
+KITTI dataset,'' \emph{Int.\ J.\ Robot.\ Res.}, vol.~32, no.~11, pp.~1231--1237, 2013.
+\end{thebibliography}
+
+\end{document}
